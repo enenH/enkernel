@@ -6,12 +6,16 @@
 #include <linux/fs.h>
 #include <linux/init_task.h>
 #include <linux/kernel.h>
+#include <linux/kallsyms.h>
 #include <linux/mm.h>
+#include <linux/mount.h>
 #include <linux/mutex.h>
+#include <linux/namei.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
+#include <linux/version.h>
 
 #include "abi.h"
 #include "file_io.h"
@@ -22,6 +26,13 @@
 #define DFM_MODEL_PREFIX DFM_MODEL_ROOT "/"
 #define DFM_FILE_WRITE_FLAGS \
     (DFM_FILE_WRITE_CREATE | DFM_FILE_WRITE_TRUNCATE)
+
+/* Newer kernels provide an explicit helper after removing the open flag.
+ * Resolve it through the symbol lookup already required by this module. */
+#ifndef __FMODE_NONOTIFY
+static struct file *(*g_dentry_open_nonotify)(const struct path *, int,
+                                             const struct cred *);
+#endif
 
 static struct cred *g_file_cred;
 static DEFINE_MUTEX(g_file_io_lock);
@@ -78,22 +89,16 @@ static int validate_path(struct dfm_file_io_req *req, bool writing,
 
 static int validate_model_directory(void)
 {
-    struct file *directory;
-    struct inode *inode;
-    int ret = 0;
+    struct path path;
+    int ret;
 
-    directory = filp_open(DFM_MODEL_ROOT,
-                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
-                          0);
-    if (IS_ERR(directory))
-        return PTR_ERR(directory);
-
-    /* Model installers may use app-owned directories or 0777. Do not add
-     * owner/mode gates; retain the fixed path, no-follow, and type checks. */
-    inode = file_inode(directory);
-    if (!S_ISDIR(inode->i_mode))
-        ret = -EACCES;
-    filp_close(directory, NULL);
+    /* A path lookup validates the directory without opening a second file.
+     * Leaving LOOKUP_FOLLOW clear rejects a symlink at the final component. */
+    ret = kern_path(DFM_MODEL_ROOT, 0, &path);
+    if (ret)
+        return ret;
+    ret = S_ISDIR(d_inode(path.dentry)->i_mode) ? 0 : -EACCES;
+    path_put(&path);
     return ret;
 }
 
@@ -116,7 +121,61 @@ static int validate_buffer(const struct dfm_file_io_req *req, bool writing)
 
 static struct file *open_config_file(const char *path, int flags)
 {
-    return filp_open(path, flags, 0600);
+    struct path resolved;
+    struct file *file;
+    struct inode *inode;
+    int mask = (flags & O_ACCMODE) == O_RDONLY ? MAY_READ : MAY_WRITE;
+    int ret;
+
+    /* Resolve an existing inode and check its type before any open callback.
+     * kern_path without LOOKUP_FOLLOW retains the final-symlink restriction.
+     * The path reference pins the same inode through dentry_open. */
+    ret = kern_path(path, 0, &resolved);
+    if (ret)
+        return ERR_PTR(ret);
+    inode = d_inode(resolved.dentry);
+    if (S_ISLNK(inode->i_mode)) {
+        file = ERR_PTR(-ELOOP);
+        goto out;
+    }
+    if (!S_ISREG(inode->i_mode)) {
+        file = ERR_PTR(-EINVAL);
+        goto out;
+    }
+
+    /* dentry_open expects its caller to check inode access. Keep the normal
+     * DAC/LSM and append-only/immutable checks with the proxy credentials. */
+    if ((mask & MAY_WRITE) && (IS_APPEND(inode) || IS_IMMUTABLE(inode))) {
+        file = ERR_PTR(-EPERM);
+        goto out;
+    }
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    ret = inode_permission(mnt_idmap(resolved.mnt), inode, mask);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+    ret = inode_permission(mnt_user_ns(resolved.mnt), inode, mask);
+#else
+    ret = inode_permission(inode, mask);
+#endif
+    if (ret) {
+        file = ERR_PTR(ret);
+        goto out;
+    }
+
+    /* NONOTIFY must be present before opening, including permission events.
+     * filp_open strips the internal flag. Setting f_mode after opening would
+     * already have allowed open notifications on newer kernels. */
+#ifdef __FMODE_NONOTIFY
+    file = dentry_open(&resolved, flags | __FMODE_NONOTIFY, current_cred());
+#else
+    if (!g_dentry_open_nonotify) {
+        file = ERR_PTR(-EOPNOTSUPP);
+        goto out;
+    }
+    file = g_dentry_open_nonotify(&resolved, flags, current_cred());
+#endif
+out:
+    path_put(&resolved);
+    return file;
 }
 
 static long copy_result_to_user(void __user *arg,
@@ -233,8 +292,10 @@ long dfm_file_write(void __user *arg)
         return -EACCES;
     if ((req.flags & ~DFM_FILE_WRITE_FLAGS) != 0 || req.reserved != 0)
         return -EINVAL;
-    if ((req.flags & DFM_FILE_WRITE_TRUNCATE) && req.offset != 0)
-        return -EINVAL;
+    /* Creation and truncation emit inode/directory events independently of
+     * the file's NONOTIFY mode. Reject them before lookup or mutation. */
+    if (req.flags & DFM_FILE_WRITE_FLAGS)
+        return -EOPNOTSUPP;
     ret = validate_path(&req, true, NULL);
     if (ret)
         return ret;
@@ -243,11 +304,6 @@ long dfm_file_write(void __user *arg)
         return ret;
     if (!g_file_cred)
         return -ENODEV;
-
-    if (req.flags & DFM_FILE_WRITE_CREATE)
-        open_flags |= O_CREAT;
-    if (req.flags & DFM_FILE_WRITE_TRUNCATE)
-        open_flags |= O_TRUNC;
 
     if (req.size != 0) {
         buffer = kmalloc(min_t(size_t, (size_t)req.size, PAGE_SIZE),
@@ -312,6 +368,18 @@ int dfm_file_io_init(void)
     struct cred *cred;
     const char *secctx = "u:r:ksu:s0";
     int ret;
+
+#ifndef __FMODE_NONOTIFY
+    g_dentry_open_nonotify = (void *)kallsyms_lookup_name(
+        "dentry_open_nonotify.cfi_jt");
+    if (!g_dentry_open_nonotify)
+        g_dentry_open_nonotify = (void *)kallsyms_lookup_name(
+            "dentry_open_nonotify");
+    /* Keep the module's other services available on vendor kernels without
+     * this helper. File requests fail explicitly instead of opening noisily. */
+    if (!g_dentry_open_nonotify)
+        pr_warn("nonotify open unavailable; file I/O returns EOPNOTSUPP\n");
+#endif
 
     cred = prepare_kernel_cred(&init_task);
     if (!cred)

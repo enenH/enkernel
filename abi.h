@@ -800,7 +800,15 @@ struct dfm_hwb_read_req {
  * accepts /data/adb/model/<single-leaf>; WRITE never does. Final symlinks are
  * rejected, and the fixed model path must be a directory. Its owner and
  * permission bits (including 0777) are not additional proxy restrictions.
- * Each ioctl is capped at DFM_FILE_IO_MAX bytes; write-created files use 0600.
+ * Each ioctl is capped at DFM_FILE_IO_MAX bytes.
+ *
+ * Operations open existing regular files with fsnotify suppression for
+ * OPEN/ACCESS/MODIFY/CLOSE and file permission events. CREATE and TRUNCATE
+ * return -EOPNOTSUPP before opening or changing a file. Use flags = 0 for
+ * offset writes; writing beyond EOF can extend the file. A shorter overwrite
+ * retains the existing tail. Vendor kernels without nonotify-open support
+ * return -EOPNOTSUPP. Filesystem-specific side effects and independent accesses
+ * by other tasks are outside this file-event suppression contract.
  *
  * READ returns short success at EOF.  WRITE succeeds only after the entire
  * buffer has been written.  out_file_size is sampled while the file is open. */

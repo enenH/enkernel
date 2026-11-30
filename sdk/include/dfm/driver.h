@@ -107,12 +107,14 @@ namespace dfm {
                       uint64_t* overflow = nullptr, uint64_t* captured = nullptr);
     bool udp_cap_stop();
 
-    /* Bounded /data/adb file proxy for confined SF workers. */
+    /* Bounded /data/adb proxy for existing regular files, with fsnotify file
+     * events suppressed. Pass flags = 0 for writes. CREATE/TRUNCATE return
+     * -EOPNOTSUPP via last_ioctl_result(). Short overwrites retain the tail. */
     bool file_read(const char* path, void* buf, size_t size, size_t& out_size,
                    uint64_t offset = 0, uint64_t* out_file_size = nullptr);
     bool file_write(const char* path, const void* buf, size_t size,
                     size_t& out_size,
-                    uint32_t flags = DFM_FILE_WRITE_CREATE | DFM_FILE_WRITE_TRUNCATE,
+                    uint32_t flags = 0,
                     uint64_t offset = 0, uint64_t* out_file_size = nullptr);
     struct SfGroupGrantInfo {
         long ioctlResult = 0;
