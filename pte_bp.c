@@ -569,15 +569,19 @@ static int cancel_steps_cpu(void *data)
 {
     struct pte_session *s = data;
     unsigned int i;
-    /* The callback runs as a stopper thread, not as the interrupted task.
-     * All other CPUs are parked, so one CPU can edit saved task state. */
-    if (smp_processor_id() == cpumask_first(cpu_online_mask))
-      for (i = 0; i < DFM_PTE_MAX_STEPPERS; ++i) {
+    if (smp_processor_id() != cpumask_first(cpu_online_mask)) return 0;
+    /* All CPUs are parked. If a preemptible state_lock holder was stopped,
+     * let it finish before changing state it may still be using. */
+    if (spin_is_locked(&state_lock)) return -EAGAIN;
+    for (i = 0; i < DFM_PTE_MAX_STEPPERS; ++i) {
         struct task_struct *task = s->steps[i].task;
         if (!task) continue;
         clear_tsk_thread_flag(task, TIF_SINGLESTEP);
         task_pt_regs(task)->pstate &= ~DBG_SPSR_SS;
     }
+    /* Revoke callback ownership before another debugger can take a step on
+     * a resumed CPU. The control path holds control_lock and the task refs. */
+    session = NULL;
     return 0;
 }
 
@@ -591,24 +595,30 @@ static void stop_session(void)
     s->active = false;
     s->rules_active = false;
     ++s->rules_revision;
-    spin_unlock_irqrestore(&state_lock, flags);
-    synchronize_srcu(&patch_srcu);
-    if (s->registered) mmu_notifier_unregister(&s->notifier, s->mm);
-    spin_lock_irqsave(&state_lock, flags);
+    /* Restore execute permission while the notifier still protects the PTEs
+     * and before faults can observe an inactive session. */
     for (i = 0; i < s->pages; ++i)
         if (s->page[i].valid) disarm_page(s, i, 0);
     spin_unlock_irqrestore(&state_lock, flags);
+    synchronize_srcu(&patch_srcu);
+    if (s->registered) mmu_notifier_unregister(&s->notifier, s->mm);
     for (;;) {
-        int rc = stop_machine(cancel_steps_cpu, s, cpu_online_mask);
+        int rc;
+        /* An inactive session cannot acquire new steps. Existing ones may
+         * have completed during either grace period or a previous retry. */
+        spin_lock_irqsave(&state_lock, flags);
+        for (i = 0; i < DFM_PTE_MAX_STEPPERS; ++i)
+            if (s->steps[i].task) break;
+        if (i == DFM_PTE_MAX_STEPPERS) session = NULL;
+        spin_unlock_irqrestore(&state_lock, flags);
+        if (i == DFM_PTE_MAX_STEPPERS) break;
+        rc = stop_machine(cancel_steps_cpu, s, cpu_online_mask);
         if (!rc) break;
         /* Final file release cannot reject teardown. Keep references and the
          * step hook alive until no task can return with an orphaned step. */
         pr_err_ratelimited("dfm: PTE step teardown failed %d; retrying safely\n", rc);
         msleep(20);
     }
-    spin_lock_irqsave(&state_lock, flags);
-    session = NULL;
-    spin_unlock_irqrestore(&state_lock, flags);
     for (i = 0; i < DFM_PTE_MAX_STEPPERS; ++i) if (s->steps[i].task) {
         struct task_struct *task = s->steps[i].task;
         put_task_struct(task);
@@ -880,7 +890,7 @@ long dfm_pte_read(struct file *owner, void __user *arg)
     struct dfm_pte_read_req req;
     struct dfm_pte_snapshot *out;
     unsigned long flags;
-    unsigned int i, start;
+    unsigned int i, start, first_count;
     int rc = 0;
     if (copy_from_user(&req, arg, sizeof(req))) return -EFAULT;
     if (req.abi_version != DFM_PTE_ABI_VERSION || req.reserved || req.reserved2) return -EINVAL;
@@ -894,17 +904,22 @@ long dfm_pte_read(struct file *owner, void __user *arg)
     if (!session) rc = -ENOENT;
     else if (session->owner != owner) rc = -EACCES;
     else {
-        *out = session->snapshot;
+        memcpy(out, &session->snapshot, offsetof(struct dfm_pte_snapshot, records));
         out->flags |= session->active ? DFM_PTE_ACTIVE : 0;
         out->page_count = session->pages;
         for (i = 0; i < session->pages; ++i) {
             if (session->page[i].valid && session->page[i].armed) out->armed_pages |= 1U << i;
             if (session->page[i].valid && session->page[i].users) out->open_pages |= 1U << i;
         }
-        start = out->total_hits > DFM_PTE_MAX_RECORDS ?
+        /* A partial ring starts at zero. A full ring starts at its oldest slot. */
+        start = out->record_count == DFM_PTE_MAX_RECORDS ?
             out->total_hits % DFM_PTE_MAX_RECORDS : 0;
-        for (i = 0; i < out->record_count; ++i)
-            out->records[i] = session->snapshot.records[(start + i) % DFM_PTE_MAX_RECORDS];
+        first_count = out->record_count - start;
+        memcpy(out->records, session->snapshot.records + start,
+               first_count * sizeof(out->records[0]));
+        if (start)
+            memcpy(out->records + first_count, session->snapshot.records,
+                   start * sizeof(out->records[0]));
     }
     spin_unlock_irqrestore(&state_lock, flags);
     mutex_unlock(&control_lock);

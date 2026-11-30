@@ -42,7 +42,8 @@ SET requires CAP_SYS_PTRACE in the initial user namespace and the target's
 normal ptrace access check, including LSM policy. A session holds the exact mm
 identity, not the numeric PID. Fork/exec/PID reuse cannot retarget it. READ is
 a non-destructive bounded snapshot with at most 64 records, ordered oldest to
-newest. Ring overwrites increment dropped. last_error is negative errno;
+newest. Under the state lock, READ copies the header once and the valid records
+in up to two contiguous spans. Ring overwrites increment dropped. last_error is negative errno;
 armed_pages/open_pages index deduplicated pages in first-PC order. Records contain
 GPR, PC/SP/PSTATE, PID/TID, sequence and monotonic time, plus Q0-Q31 (128 bits
 each), FPCR and FPSR. A zero fp_status is required before using the vector fields;
@@ -187,10 +188,13 @@ classes disarm their page with EOPNOTSUPP before native execution: inserting
 debug exceptions through an exclusive retry loop can otherwise prevent forward
 progress. These failures are visible in last_error/DFM_PTE_INVALIDATED.
 
-CLEAR/final close first stops new steps and restores managed permissions. A
-stop-machine rendezvous clears owned saved stepping state before references
-are freed; unrelated CPU debug controls are left untouched. Failed rendezvous
-attempts retain the session references and retry. Module exit unregisters the
+CLEAR and final close stop new steps and restore managed page permissions under
+the same lock, before waiting for in-flight register writes and unregistering
+the MMU notifier. If all owned steps have finished, cleanup releases its
+references immediately after those waits. If steps remain, a stop-machine
+rendezvous clears their saved stepping state and detaches the session before
+CPUs resume. On failure, cleanup retains its references and checks again for
+pending steps before retrying. Module exit unregisters the
 6.18 Kprobe (which drains pre-handlers), detaches the callbacks and
 drains both fetched entries and sleeping original-fault calls with Tasks RCU
 and SRCU before releasing callback text. Partial SET/hook installation rolls
@@ -215,8 +219,12 @@ overwrites the probe is outside the session's ownership.
     python3 tests/run_pte_host.py
     python3 tests/run_pte_backend_host.py
 
-The host model executes production fault, native-step completion, ring and MMU
-notifier paths at O0/O2. It covers repeated rearming, AF/dirty preservation,
+The host model executes production fault, native-step completion, ring, MMU
+notifier and teardown paths at O0/O2. Teardown cases check page permissions at
+the start of the grace period, the idle close path, failed rendezvous retries,
+and delivery of the next debugger step after CPUs resume. READ cases cover
+empty, partial, full and wrapped rings, including record order and unused slots.
+The model also covers repeated rearming, AF/dirty preservation,
 stale PFNs, invalidation during a step, wrong mm/fault type, existing stepping,
 exclusive rejection, bounds and ring overflow. Vector cases verify all Q halves,
 FPCR/FPSR, live state synchronization instead of stale saved bytes, split SVE

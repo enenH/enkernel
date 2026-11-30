@@ -46,11 +46,15 @@ typedef int spinlock_t;
 #define pte_present(x) ((x) & 1)
 #define untagged_addr(x) (x)
 #define offset_in_page(x) ((x) & (PAGE_SIZE - 1))
-struct mm_struct { pte_t entries[DFM_PTE_MAX_POINTS]; };
-struct page { unsigned char data[PAGE_SIZE]; };
+struct mm_struct { pte_t entries[DFM_PTE_MAX_POINTS]; int refs; };
+struct page { unsigned char data[PAGE_SIZE]; int refs; };
 struct file { int id; };
 struct mmu_notifier { int unused; };
 struct mmu_notifier_range { unsigned long start, end; };
+struct mmu_notifier_ops {
+    int (*invalidate_range_start)(struct mmu_notifier *, const struct mmu_notifier_range *);
+    void (*release)(struct mmu_notifier *, struct mm_struct *);
+};
 struct pt_regs { uint64_t regs[31], sp, pc, pstate; int kernel, compat; };
 struct user_fpsimd_state { unsigned __int128 vregs[32]; uint32_t fpsr, fpcr, reserved[2]; };
 struct task_struct {
@@ -98,8 +102,15 @@ static bool ns_capable(int *ns, int cap) { (void)ns; (void)cap; return ptrace_ca
 static void mutex_lock(int *lock) { assert(!*lock); ++*lock; }
 static void mutex_unlock(int *lock) { assert(*lock==1); --*lock; }
 static void *kvcalloc(size_t n, size_t size, int flags) { (void)flags; return calloc(n,size); }
+static void *kvzalloc(size_t size, int flags) { return kvcalloc(1, size, flags); }
 static void kvfree(void *p) { free(p); }
 static unsigned long copy_from_user(void *out, const void *in, size_t n) { if(!in)return n;memcpy(out,in,n);return 0; }
+static unsigned long copy_to_user(void *out, const void *in, size_t n)
+{
+    if (!out) return n;
+    memcpy(out, in, n);
+    return 0;
+}
 #define u64_to_user_ptr(p) ((void *)(uintptr_t)(p))
 static struct user_fpsimd_state live_fp;
 static bool supports_fp = true;
@@ -130,6 +141,7 @@ static int sync_calls;
 static void preserve_sve_mock(void) { ++preserve_calls; saved_sve = live_fp; }
 static void sync_sve_mock(struct task_struct *t) { ++sync_calls; t->thread.uw.fpsimd_state = saved_sve; }
 static spinlock_t state_lock;
+static bool spin_is_locked(spinlock_t *lock) { return *lock != 0; }
 static int tlbs;
 static int inject_hardware_update;
 static uint64_t compare_exchange(uint64_t *p, uint64_t old, uint64_t value)
@@ -159,6 +171,18 @@ static pte_t *lock_pte(struct mm_struct *mm, unsigned long a, spinlock_t **lock)
 static void unlock_pte(spinlock_t *lock) { (void)lock; }
 static void disable_local_step(struct pt_regs *r)
 { current->step = 0; r->pstate &= ~DBG_SPSR_SS; }
+static void put_page(struct page *page) { assert(page->refs > 0); --page->refs; }
+static void mmdrop(struct mm_struct *mm) { assert(mm->refs > 0); --mm->refs; }
+static void clear_tsk_thread_flag(struct task_struct *t, int flag)
+{ assert(flag == TIF_SINGLESTEP); t->step = 0; }
+static int mock_cpu;
+#define smp_processor_id() mock_cpu
+static const int cpu_online_mask[] = {0, 1};
+#define cpumask_first(mask) ((mask)[0])
+#define pr_err_ratelimited(...) ((void)0)
+static void mmu_notifier_unregister(struct mmu_notifier *notifier, struct mm_struct *mm);
+static int stop_machine(int (*fn)(void *), void *data, const int *mask);
+static void msleep(unsigned int ms);
 #include "pte_under_test.h"
 static void preserve_and_change_generation(void) {
     preserve_mock();
@@ -175,6 +199,58 @@ static struct mm_struct mm;
 static struct task_struct task;
 static struct page code;
 static const unsigned long syndrome = (0x20UL << 26) | 15;
+static const unsigned long step_syndrome = (unsigned long)ESR_ELx_EC_SOFTSTP_LOW << 26;
+enum stop_failure { STOP_OK, STOP_UNAVAILABLE, STATE_LOCK_BUSY };
+static enum stop_failure next_failure;
+static int stop_calls, unregister_calls;
+static bool complete_on_retry;
+
+static void mmu_notifier_unregister(struct mmu_notifier *notifier, struct mm_struct *target)
+{
+    assert(syncs == 1 && !unregister_calls);
+    ++unregister_calls;
+    notifier_ops.release(notifier, target);
+}
+
+static int stop_machine(int (*fn)(void *), void *data, const int *mask)
+{
+    assert(data == session && mask == cpu_online_mask && unregister_calls == 1);
+    assert(task.refs == 1 && task.step && (regs.pstate & DBG_SPSR_SS));
+    ++stop_calls;
+    if (next_failure == STOP_UNAVAILABLE) {
+        next_failure = STOP_OK;
+        return -EAGAIN;
+    }
+    mock_cpu = 1;
+    assert(!fn(data) && task.step);
+    mock_cpu = 0;
+    if (next_failure == STATE_LOCK_BUSY) {
+        state_lock = 1;
+        assert(fn(data) == -EAGAIN);
+        state_lock = 0;
+        next_failure = STOP_OK;
+        return -EAGAIN;
+    }
+    assert(!fn(data));
+    assert(!task.step && !(regs.pstate & DBG_SPSR_SS));
+    /* Deliver a new debugger step as soon as the CPUs resume. */
+    task.step = 1;
+    regs.pstate |= DBG_SPSR_SS;
+    assert(step_handler(&regs, step_syndrome) == DBG_HOOK_ERROR);
+    assert(task.step && (regs.pstate & DBG_SPSR_SS));
+    return 0;
+}
+
+static void msleep(unsigned int ms)
+{
+    assert(ms && session && task.refs == 1 && code.refs == 1 && mm.refs == 1);
+    assert(task.step && (regs.pstate & DBG_SPSR_SS));
+    if (complete_on_retry) {
+        assert(step_handler(&regs, step_syndrome) == DBG_HOOK_HANDLED);
+        assert(!task.refs && !task.step && !(mm.entries[0] & PTE_UXN));
+    }
+}
+
 static void reset(void)
 {
     memset(&state, 0, sizeof(state)); memset(&mm, 0, sizeof(mm));
@@ -203,6 +279,34 @@ static void reset(void)
     ((u32 *)code.data)[0] = 0xd503201f; // NOP
     assert(set_armed(&mm, &state.page[0], true) == 0);
 }
+static void check_disarmed_before_drain(void)
+{
+    assert(!(mm.entries[0] & PTE_UXN) && !unregister_calls);
+    assert(!handle_fault(regs.pc, syndrome, &regs));
+}
+
+static void teardown(bool pending, enum stop_failure failure, bool finish_during_retry)
+{
+    reset();
+    session = malloc(sizeof(*session));
+    assert(session);
+    *session = state;
+    session->registered = true;
+    code.refs = mm.refs = 1;
+    stop_calls = unregister_calls = 0;
+    next_failure = failure;
+    complete_on_retry = finish_during_retry;
+    if (pending) assert(handle_fault(regs.pc, syndrome, &regs));
+    on_sync = check_disarmed_before_drain;
+    if (pending) dfm_pte_release(state.owner);
+    else assert(!dfm_pte_clear(state.owner));
+    assert(!session && !task.refs && !code.refs && !mm.refs);
+    assert(unregister_calls == 1 && syncs == 1 && next_failure == STOP_OK);
+    assert(stop_calls == (failure != STOP_OK) + (pending && !finish_during_retry));
+    assert(!(mm.entries[0] & PTE_UXN));
+    assert(!dfm_pte_clear(state.owner) && syncs == 1);
+}
+
 static void persistent_rules(bool saved_only)
 {
     struct dfm_pte_rule rule = { .address=PAGE_SIZE, .x_mask=1U | (1U<<30),
@@ -271,6 +375,50 @@ static void persistent_rules(bool saved_only)
     session=NULL;assert(dfm_pte_rules(&outsider,&req)==-ENOENT);
     puts("PTE persistent register rules passed: 200 autonomous masked writes, pre-write records, ownership/generation, replace/remove and all-or-none failure");
 }
+static void read_snapshots(void)
+{
+    static struct dfm_pte_snapshot out;
+    static const struct dfm_pte_record zero;
+    struct dfm_pte_read_req req = {
+        .abi_version = DFM_PTE_ABI_VERSION, .buf = (uintptr_t)&out
+    };
+    struct file outsider = {2};
+    const unsigned capacity = DFM_PTE_MAX_RECORDS;
+    reset();
+    state.snapshot.abi_version = DFM_PTE_ABI_VERSION;
+    state.snapshot.pid = task.pid;
+    memset(state.snapshot.records, 0xa5, sizeof(state.snapshot.records));
+    assert(dfm_pte_read(state.owner, NULL) == -EFAULT);
+    req.reserved2 = 1;
+    assert(dfm_pte_read(state.owner, &req) == -EINVAL && !req.out_size);
+    req.reserved2 = 0;
+    req.buf_size = sizeof(out) - 1;
+    assert(dfm_pte_read(state.owner, &req) == -ENOSPC && req.out_size == sizeof(out));
+    req.buf_size = sizeof(out);
+    out.generation = 99;
+    assert(dfm_pte_read(&outsider, &req) == -EACCES && out.generation == 99);
+    for (unsigned hits = 0; hits <= 2 * capacity; ++hits) {
+        unsigned count = hits < capacity ? hits : capacity;
+        if (hits) assert(handle_fault(regs.pc, syndrome, &regs));
+        assert(!dfm_pte_read(state.owner, &req));
+        assert(out.abi_version == DFM_PTE_ABI_VERSION && out.flags == DFM_PTE_ACTIVE);
+        assert(out.generation == 1 && out.pid == task.pid && out.point_count == 1);
+        assert(out.addresses[0] == regs.pc && out.page_count == 1);
+        assert(out.armed_pages == !hits && out.open_pages == !!hits);
+        assert(out.total_hits == hits && out.record_count == count && out.dropped == hits - count);
+        for (unsigned i = 0; i < count; ++i) {
+            uint64_t seq = hits - count + i + 1;
+            assert(out.records[i].sequence == seq);
+            assert(!memcmp(&out.records[i], &state.snapshot.records[(seq - 1) % capacity], sizeof(zero)));
+            if (i) assert(out.records[i].timestamp_ns >= out.records[i - 1].timestamp_ns);
+        }
+        for (unsigned i = count; i < capacity; ++i)
+            assert(!memcmp(&out.records[i], &zero, sizeof(zero)));
+        if (hits) cancel_current(&regs);
+    }
+    session = NULL;
+    assert(dfm_pte_read(state.owner, &req) == -ENOENT && out.total_hits == 2 * capacity);
+}
 static void predicate_rules(bool saved_only)
 {
     struct dfm_pte_rule rule = { .address=PAGE_SIZE, .q_mask=1U<<3,
@@ -306,6 +454,12 @@ static void predicate_rules(bool saved_only)
 }
 int main(void)
 {
+    read_snapshots();
+    teardown(false, STOP_OK, false);
+    teardown(true, STOP_OK, false);
+    teardown(true, STOP_UNAVAILABLE, false);
+    teardown(true, STOP_UNAVAILABLE, true);
+    teardown(true, STATE_LOCK_BUSY, false);
     {
         struct dfm_pte_rule rule={ .address=PAGE_SIZE,.q_mask=1U<<3,.flags=DFM_PTE_RULE_PROBABILITY,.reserved=25 };
         struct dfm_pte_rules_req req={ .abi_version=DFM_PTE_RULES_ABI_VERSION,.generation=1,.rules=(uintptr_t)&rule,.count=1 };
