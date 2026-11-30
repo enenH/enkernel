@@ -89,7 +89,8 @@ namespace dfm {
      * idempotent. Only the file description that SET the session can read or
      * clear it. See docs/pte-breakpoints.md for page/stepping restrictions. */
     long pte_info(dfm_pte_info_req& out);
-    long pte_set(int pid, const uint64_t* addresses, size_t count);
+    long pte_set(int pid, const uint64_t* addresses, size_t count,
+                 uint32_t flags = 0);
     // ABI 2: q[32][2]/fpcr/fpsr are valid only when record.fp_status == 0.
     long pte_read(dfm_pte_snapshot& out);
     /* Replace persistent rules once; no per-hit communication. generation is

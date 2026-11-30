@@ -6,7 +6,8 @@ static inline int dfm_pte_validate(const struct dfm_pte_set_req *r,
                                    uint64_t limit)
 {
     unsigned int i, j;
-    if (r->abi_version != DFM_PTE_ABI_VERSION || r->pid <= 0 || r->flags ||
+    if (r->abi_version != DFM_PTE_ABI_VERSION || r->pid <= 0 ||
+        (r->flags & ~DFM_PTE_SET_BRK_SHADOW) ||
         r->reserved[0] || r->reserved[1] || !r->point_count ||
         r->point_count > DFM_PTE_MAX_POINTS)
         return -EINVAL;
@@ -31,6 +32,60 @@ static inline int dfm_pte_value_matches(uint64_t now, uint64_t original,
 
 /* Native exception boundaries can destroy an exclusive reservation. Refuse
  * the whole exclusive/CAS/LSE classes instead of risking an endless retry. */
+/* BRK backend semantic emulator. Keep the whitelist narrow: unsupported
+ * instructions must be rejected at SET rather than silently misexecuted.
+ * This covers A64 ADD/SUB (immediate), including W/X and SP/ZR aliases. */
+static inline int dfm_pte_brk_instruction_supported(uint32_t insn)
+{
+    return (insn & 0x1f000000U) == 0x11000000U;
+}
+
+static inline int dfm_pte_brk_emulate(uint32_t insn, uint64_t regs[31],
+                                      uint64_t *sp, uint64_t *pstate)
+{
+    uint32_t sf, op, set_flags, rd, rn;
+    uint64_t a, b, result, mask, sign;
+    int carry, overflow;
+
+    if (!dfm_pte_brk_instruction_supported(insn) || !regs || !sp || !pstate)
+        return -EOPNOTSUPP;
+
+    sf = insn >> 31;
+    op = (insn >> 30) & 1U;
+    set_flags = (insn >> 29) & 1U;
+    rd = insn & 31U;
+    rn = (insn >> 5) & 31U;
+    a = rn == 31U ? *sp : regs[rn];
+    b = (uint64_t)((insn >> 10) & 0xfffU) << (((insn >> 22) & 1U) ? 12 : 0);
+    mask = sf ? ~0ULL : 0xffffffffULL;
+    sign = sf ? (1ULL << 63) : (1ULL << 31);
+    a &= mask;
+
+    if (op) {
+        result = (a - b) & mask;
+        carry = a >= b; /* ARM C is NOT-borrow for subtraction. */
+        overflow = !!(((a ^ b) & (a ^ result) & sign));
+    } else {
+        result = (a + b) & mask;
+        carry = sf ? result < a : ((a & mask) + b) > mask;
+        overflow = !!((~(a ^ b) & (a ^ result) & sign));
+    }
+
+    if (set_flags) {
+        uint64_t nzcv = (result & sign ? 1ULL << 31 : 0) |
+                        (result == 0 ? 1ULL << 30 : 0) |
+                        (carry ? 1ULL << 29 : 0) |
+                        (overflow ? 1ULL << 28 : 0);
+        *pstate = (*pstate & ~0xf0000000ULL) | nzcv;
+    }
+
+    if (rd != 31U)
+        regs[rd] = result;
+    else if (!set_flags)
+        *sp = result;
+    return 0;
+}
+
 static inline int dfm_pte_instruction_safe(uint32_t insn)
 {
     return (insn & 0x3f000000U) != 0x08000000U &&

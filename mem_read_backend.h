@@ -5,6 +5,7 @@
 #include <linux/sched/mm.h>
 #include <linux/swap.h>
 #include <linux/swapops.h>
+#include "pte_bp.h"
 
 /* Adapted from Qdrive/bpDrive-main under Apache-2.0; see
  * docs/third-party/Qdrive-NOTICE.md. Included in mem.c after RAM alias setup.
@@ -390,7 +391,9 @@ static long mem_copy_range(struct mm_struct *mm, unsigned long address,
         if (!vma || va < vma->vm_start || length > vma->vm_end - va) rc = -EFAULT;
         else if (vma->vm_flags & (VM_IO | VM_PFNMAP | VM_MIXEDMAP | VM_HUGETLB))
             rc = -EOPNOTSUPP;
-        else rc = mem_resident_copy(mm, va, buffer, length, clean);
+        else rc = dfm_pte_copy_original_page(mm, va, buffer, length);
+        if (rc == -ENOENT)
+            rc = mem_resident_copy(mm, va, buffer, length, clean);
         /* Retain the stable VMA, but never the NC lock over sleeping swap I/O. */
         up_read(&__linearmap_rwlock);
         if (rc == -ENODATA) rc = bp_bk_swap_copy(mm, vma, va, buffer, length);
