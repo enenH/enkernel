@@ -32,15 +32,28 @@ with tempfile.TemporaryDirectory(prefix='dfm-pte-abi-') as directory:
             write(fault, 'struct fault_info {\n'
                   f' int (*fn)(unsigned long far, unsigned {width} esr, struct pt_regs *regs);\n'
                   ' int sig, code;\n const char *name;\n};\n', crlf)
-            write(header, 'struct step_hook {\n'
+            write(header, 'struct break_hook {\n'
+                  f' int (*fn)(struct pt_regs *regs, unsigned {width} esr);\n'
+                  ' unsigned short imm, mask;\n};\n'
+                  'void register_user_break_hook(struct break_hook *hook);\n'
+                  'struct step_hook {\n'
                   f' int (*fn)(struct pt_regs *regs, unsigned {width} esr);\n'
                   '};\nvoid register_user_step_hook(struct step_hook *hook);\n', crlf)
             expected = ['-DDFM_PTE_USER_STEP_HOOK']
             if width == 'int':
-                expected += ['-DDFM_PTE_STEP_ESR32', '-DDFM_PTE_FAULT_ESR32']
+                expected += ['-DDFM_PTE_STEP_ESR32', '-DDFM_PTE_FAULT_ESR32',
+                             '-DDFM_PTE_BRK_ESR32']
             assert detect() == expected
 
-        write(header, '/* Legacy step hook removed. */\n', crlf)
+        write(header, 'struct step_hook {\n'
+              ' int (*fn)(struct pt_regs *regs, unsigned long esr);\n'
+              '};\nvoid register_user_step_hook(struct step_hook *hook);\n', crlf)
+        assert detect() == ['-DDFM_PTE_USER_STEP_HOOK', '-DDFM_PTE_NO_BRK_HOOK']
+        write(header, 'struct break_hook {\n'
+              ' int (*fn)(struct pt_regs *regs, unsigned long esr);\n'
+              ' unsigned short imm, mask;\n};\n'
+              'void register_user_break_hook(struct break_hook *hook);\n'
+              '/* Legacy step hook removed. */\n', crlf)
         write(sched, 'TRACE_EVENT(sched_process_exit,\n'
               ' TP_PROTO(struct task_struct *p, bool group_dead), TP_ARGS(p, group_dead));\n', crlf)
         signature = 'void do_el0_softstep(unsigned long esr, struct pt_regs *regs)\n'
