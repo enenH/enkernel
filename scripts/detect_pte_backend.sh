@@ -18,12 +18,6 @@ case "$exit_type" in
   *'TP_PROTO(struct task_struct *p)'*) exit_flag='' ;;
   *) exit 0 ;;
 esac
-brk_type=$(sed -n '/struct break_hook {/,/^};/p' "$header" | tr '\n' ' ')
-case "$brk_type" in
-  *'unsigned int esr'*) brk_flag=' -DDFM_PTE_BRK_ESR32' ;;
-  *'unsigned long esr'*) brk_flag='' ;;
-  *) brk_flag=' -DDFM_PTE_NO_BRK_HOOK' ;;
-esac
 if grep -q 'struct step_hook {' "$header"; then
   grep -q 'register_user_step_hook' "$header" || exit 0
   step_type=$(sed -n '/struct step_hook {/,/^};/p' "$header" | tr '\n' ' ')
@@ -32,11 +26,11 @@ if grep -q 'struct step_hook {' "$header"; then
     *'unsigned long esr'*) step='' ;;
     *) exit 0 ;;
   esac
-  printf '%s\n' "-DDFM_PTE_USER_STEP_HOOK$step$fault$exit_flag$brk_flag"
+  printf '%s\n' "-DDFM_PTE_USER_STEP_HOOK$step$fault$exit_flag"
 else
   # 6.18: only this recognized void AAPCS entry can be skipped safely.
   test -r "$monitor" || exit 0
   grep -q 'NOKPROBE_SYMBOL(do_el0_softstep)' "$monitor" && exit 0
   grep -Eq '^void do_el0_softstep\(unsigned long esr, struct pt_regs \*regs\)' "$monitor" || exit 0
-  printf '%s\n' "-DDFM_PTE_SOFTSTEP_KPROBE$fault$exit_flag$brk_flag"
+  printf '%s\n' "-DDFM_PTE_SOFTSTEP_KPROBE$fault$exit_flag"
 fi

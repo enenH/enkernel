@@ -231,9 +231,6 @@ static void *backing_memcpy(void *out, const void *in, size_t n) {
 }
 #define memcpy backing_memcpy
 static bool fatal_signal_pending(void *task) { (void)task;return interrupted; }
-static int dfm_pte_copy_original_page(struct mm_struct *m, unsigned long a,
-                                      void *b, size_t n)
-{ (void)m; (void)a; (void)b; (void)n; return -ENOENT; }
 
 #include "read_under_test.h"
 #undef memcpy

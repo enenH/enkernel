@@ -22,13 +22,6 @@ this backend. The normal `dfm::pte_set()` call continues to select the UXN
 backend; pass `DFM_PTE_SET_BRK_SHADOW` as the optional fourth argument to select
 BRK mode after checking `DFM_PTE_INFO_BRK_SHADOW`.
 
-The BRK backend requires the kernel's ARM64 `struct break_hook` / user-break
-registration API and a recognized ESR callback width. It is detected from the
-selected kernel source at build time. Android 5.10 through 6.6 DDK trees provide
-the hook; the current Android 6.18 DDK tree does not, so `INFO_BRK_SHADOW` is
-clear there and BRK SET returns `EOPNOTSUPP`. UXN tracing remains available on
-that KMI.
-
 This is not an I/D dual view. ARM64 stage-1 translation uses the same mapping
 for instruction fetch and a target data load from the same VA, so the target's
 ordinary read of a patched code address observes the BRK word. DFM's controlled

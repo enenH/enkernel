@@ -7,6 +7,7 @@
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/ktime.h>
+#include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/mmu_notifier.h>
 #include <linux/mutex.h>
@@ -121,24 +122,15 @@ static void (*update_user_fpsimd)(const struct user_fpsimd_state *);
 static void (*flush_user_fpsimd)(struct task_struct *);
 static struct tracepoint *fork_trace, *exit_trace, *sys_trace, *signal_trace;
 static bool fork_registered, exit_registered, sys_registered, signal_registered;
-#ifndef DFM_PTE_NO_BRK_HOOK
 static bool brk_hook_registered;
-#endif
 #define DFM_PTE_BRK_IMM 0xDFA1U
 #ifdef CONFIG_ARM64_PA_BITS_52
 #define DFM_PTE_PHYS_ADDR_MASK PHYS_TO_PTE_ADDR_MASK
 #else
 #define DFM_PTE_PHYS_ADDR_MASK PTE_ADDR_LOW
 #endif
-#ifndef DFM_PTE_NO_BRK_HOOK
-#ifdef DFM_PTE_BRK_ESR32
-typedef unsigned int pte_brk_esr_t;
-#else
-typedef unsigned long pte_brk_esr_t;
-#endif
 static void (*register_brk_hook_fn)(struct break_hook *);
 static void (*unregister_brk_hook_fn)(struct break_hook *);
-#endif
 
 static unsigned long symbol(const char *name)
 {
@@ -518,8 +510,7 @@ out:
     return handled;
 }
 
-#ifndef DFM_PTE_NO_BRK_HOOK
-static int pte_brk_handler(struct pt_regs *regs, pte_brk_esr_t esr)
+static int pte_brk_handler(struct pt_regs *regs, unsigned long esr)
 {
     struct user_fpsimd_state fp = {0};
     struct pte_session *s;
@@ -533,7 +524,7 @@ static int pte_brk_handler(struct pt_regs *regs, pte_brk_esr_t esr)
 
     if (!regs || !user_mode(regs) || compat_user_mode(regs) ||
         ESR_ELx_EC(esr) != ESR_ELx_EC_BRK64 ||
-        (esr & 0xffffU) != DFM_PTE_BRK_IMM)
+        esr_brk_comment(esr) != DFM_PTE_BRK_IMM)
         return DBG_HOOK_ERROR;
 
     pc = untagged_addr(regs->pc);
@@ -578,7 +569,6 @@ static struct break_hook pte_brk_hook = {
     .imm = DFM_PTE_BRK_IMM,
     .mask = 0,
 };
-#endif
 
 #define FAULT_WRAPPER(n) \
 static __nocfi int fault_##n(unsigned long far, pte_fault_esr_t esr, \
@@ -840,9 +830,6 @@ static int resolve_backend(void)
 
 static int resolve_brk_symbols(void)
 {
-#ifdef DFM_PTE_NO_BRK_HOOK
-    return -EOPNOTSUPP;
-#else
     if (!register_brk_hook_fn)
         register_brk_hook_fn = (void *)symbol("register_user_break_hook");
     if (!unregister_brk_hook_fn)
@@ -853,14 +840,10 @@ static int resolve_brk_symbols(void)
         fork_trace = (void *)symbol("__tracepoint_sched_process_fork");
     return register_brk_hook_fn && unregister_brk_hook_fn && target_access &&
            fork_trace ? 0 : -EOPNOTSUPP;
-#endif
 }
 
 static int ensure_brk_hook(void)
 {
-#ifdef DFM_PTE_NO_BRK_HOOK
-    return -EOPNOTSUPP;
-#else
     bool added_brk = false;
     int rc;
 
@@ -885,7 +868,6 @@ static int ensure_brk_hook(void)
         fork_registered = true;
     }
     return 0;
-#endif
 }
 
 static int ensure_hooks(void)
@@ -1060,6 +1042,7 @@ long dfm_pte_set(struct file *owner, void __user *arg)
         p->valid = true;
         unlock_pte(ptl);
         if (s->brk_shadow) {
+            void *clean, *exec;
             for (j = 0; j < req.point_count; ++j) {
                 u32 original_insn;
                 if ((req.addresses[j] & PAGE_MASK) != address)
@@ -1075,7 +1058,9 @@ long dfm_pte_set(struct file *owner, void __user *arg)
                 break;
             p->exec_page = alloc_page(GFP_ATOMIC | __GFP_ZERO);
             if (!p->exec_page) { rc = -ENOMEM; break; }
-            memcpy(page_address(p->exec_page), page_address(p->page), PAGE_SIZE);
+            clean = kmap_local_page(p->page);
+            exec = kmap_local_page(p->exec_page);
+            memcpy(exec, clean, PAGE_SIZE);
             for (j = 0; j < req.point_count; ++j) {
                 u32 brk_insn;
                 unsigned long off;
@@ -1083,9 +1068,10 @@ long dfm_pte_set(struct file *owner, void __user *arg)
                     continue;
                 off = offset_in_page(req.addresses[j]);
                 brk_insn = 0xd4200000U | (DFM_PTE_BRK_IMM << 5);
-                memcpy((char *)page_address(p->exec_page) + off, &brk_insn,
-                       sizeof(brk_insn));
+                memcpy((char *)exec + off, &brk_insn, sizeof(brk_insn));
             }
+            kunmap_local(exec);
+            kunmap_local(clean);
             flush_icache_range((unsigned long)page_address(p->exec_page),
                                (unsigned long)page_address(p->exec_page) + PAGE_SIZE);
             p->brk_shadow = true;
@@ -1240,13 +1226,11 @@ void dfm_pte_exit(void)
 {
     mutex_lock(&control_lock);
     stop_session();
-#ifndef DFM_PTE_NO_BRK_HOOK
     if (brk_hook_registered) {
         unregister_brk_hook_fn(&pte_brk_hook);
         brk_hook_registered = false;
         synchronize_rcu();
     }
-#endif
     remove_hooks();
     mutex_unlock(&control_lock);
 }

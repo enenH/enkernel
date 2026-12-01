@@ -45,7 +45,6 @@ static bool raw_invalid(dfm_pte_set_req& r) {
     errno = 0;
     return ioctl(dfm::native_handle(), DFM_IOCTL_PTE_SET, &r) == -1 && errno == EINVAL;
 }
-struct PteDirectRead { uint32_t word; };
 static int run() {
     if (getuid() != 0) { std::puts("SKIP: root required for target ptrace policy"); return 77; }
     require(dfm::init(), "driver connection");
@@ -70,10 +69,6 @@ static int run() {
     std::memcpy(code, dfm_pte_vector_begin, code_bytes);
     __builtin___clear_cache(static_cast<char*>(code), static_cast<char*>(code) + code_bytes);
     require(mprotect(code, page_size, PROT_READ | PROT_EXEC) == 0, "RX fixture");
-    auto* direct = static_cast<PteDirectRead*>(mmap(nullptr, sizeof(PteDirectRead),
-        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
-    require(direct != MAP_FAILED, "shared direct-read result");
-    direct->word = 0;
     const pid_t child = fork(); require(child >= 0, "fork fixture");
     if (!child) {
         raise(SIGSTOP);
@@ -95,8 +90,9 @@ static int run() {
                 }
                 const auto in = vector_image(batch, i); VectorImage returned{};
                 if (batch == 5) {
-                    direct->word = *reinterpret_cast<volatile const uint32_t*>(
+                    const auto direct = *reinterpret_cast<volatile const uint32_t*>(
                         static_cast<const char*>(code) + point_offset);
+                    if (direct != (0xd4200000U | (0xDFA1U << 5))) _exit(4);
                 }
                 auto expected=in;uint64_t expected_result=i+1;
                 if (batch==2 || batch==3) {
@@ -112,10 +108,10 @@ static int run() {
         _exit(0);
     }
     struct Cleanup {
-        pid_t pid; void* code; size_t size; void* direct;
+        pid_t pid; void* code; size_t size;
         ~Cleanup() { dfm::pte_clear(); if (pid > 0) { kill(pid, SIGKILL); waitpid(pid, nullptr, 0); }
-                     munmap(code, size); munmap(direct, sizeof(PteDirectRead)); dfm::close(); }
-    } cleanup{child, code, page_size, direct};
+                     munmap(code, size); dfm::close(); }
+    } cleanup{child, code, page_size};
     wait_stopped(child);
     const uint64_t address = reinterpret_cast<uint64_t>(code) + point_offset;
     dfm_pte_set_req bad{}; bad.abi_version = 0; bad.pid = child;
@@ -155,30 +151,21 @@ static int run() {
                 "persistent rules applied only during their configured batches");
         require(std::memcmp(code, dfm_pte_vector_begin, code_bytes) == 0, "original instructions unchanged");
     }
-    require(dfm::pte_clear() == 0 && dfm::pte_clear() == 0, "idempotent UXN clear");
-    if (info.flags & DFM_PTE_INFO_BRK_SHADOW) {
-        require(dfm::pte_set(child, &address, 1, DFM_PTE_SET_BRK_SHADOW) == 0,
-                "set BRK shadow backend");
-        uint32_t original_word = 0, observed_word = 0;
-        std::memcpy(&original_word, static_cast<const char*>(code) + point_offset,
-                    sizeof(original_word));
-        require(original_word == 0x91000400U, "original ADD-immediate fixture");
-        require(dfm::read_memory(child, address, &observed_word, sizeof(observed_word)) &&
-                observed_word == original_word, "controlled read returns original instruction");
-        require(kill(child, SIGCONT) == 0, "resume child with BRK shadow"); wait_stopped(child);
-        require(dfm::pte_read(*out) == 0 && out->total_hits == 100 && out->last_error == 0,
-                "BRK shadow emulates 100 ADD-immediate hits");
-        require(direct->word == (0xd4200000U | (0xDFA1U << 5)),
-                "target direct data read observes BRK word");
-        require(dfm::read_memory(child, address, &observed_word, sizeof(observed_word)) &&
-                observed_word == original_word, "controlled read returns original sidecar");
-        require(dfm::pte_clear() == 0, "clear BRK shadow backend");
-    } else {
-        std::puts("DFM_PTE_DEVICE_BRK_SKIP: kernel user-break hook unavailable");
-        require(kill(child, SIGCONT) == 0, "resume child after UXN clear"); wait_stopped(child);
-        require(direct->word == 0x91000400U, "unpatched target direct read is original instruction");
-        require(dfm::pte_read(*out) == -ENOENT, "clear removes UXN session");
-    }
+    require(dfm::pte_clear() == 0 && dfm::pte_clear() == 0, "idempotent clear");
+    require(dfm::pte_set(child, &address, 1, DFM_PTE_SET_BRK_SHADOW) == 0,
+            "set BRK shadow backend");
+    uint32_t original_word = 0, observed_word = 0;
+    std::memcpy(&original_word, static_cast<const char*>(code) + point_offset,
+                sizeof(original_word));
+    require(original_word == 0x91000400U, "original ADD-immediate fixture");
+    require(dfm::read_memory(child, address, &observed_word, sizeof(observed_word)) &&
+            observed_word == original_word, "controlled read returns original instruction");
+    require(kill(child, SIGCONT) == 0, "resume child with BRK shadow"); wait_stopped(child);
+    require(dfm::pte_read(*out) == 0 && out->total_hits == 100 && out->last_error == 0,
+            "BRK shadow emulates 100 ADD-immediate hits");
+    require(dfm::read_memory(child, address, &observed_word, sizeof(observed_word)) &&
+            observed_word == original_word, "controlled process-memory read returns original sidecar");
+    require(dfm::pte_clear() == 0, "clear BRK shadow backend");
     require(kill(child, SIGCONT) == 0, "finish child");
     require(dfm::pte_read(*out) == -ENOENT, "clear removes session");
     int status = 0;
