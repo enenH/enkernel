@@ -47,6 +47,7 @@ jobs:
           set -euo pipefail
           make -j"$(nproc)" KDIR="${KERNEL_SRC:?KERNEL_SRC is not set}"
           test -s dfm.ko
+          ! llvm-nm --defined-only dfm.ko | grep -q "dfm_file_query_fd"
           # Never accept a stub-only build of the PTE ABI.
           grep -oE -- '-DDFM_PTE_[A-Z0-9_]+' .pte_bp.o.cmd | sort -u
           if [[ "$KMI" == android17-6.18 ]]; then
@@ -103,7 +104,7 @@ jobs:
       - name: Build and install SDK
         run: |
           set -euo pipefail
-          python3 tests/run_fd_query_host.py
+          python3 tests/run_file_read_host.py
           python3 tests/run_memory_read_host.py
           python3 tests/run_swap_reader_abi_host.py
           python3 tests/run_shared_ipc_host.py
@@ -118,7 +119,7 @@ jobs:
             -DENKERNEL_BUILD_TESTS=ON
           cmake --build build/sdk --parallel "$(nproc)"
           cmake --install build/sdk --prefix "$PWD/out/enkernel-sdk-arm64-v8a"
-          install -m 755 build/sdk/tests/dfm_fd_query_check out/enkernel-sdk-arm64-v8a/bin/
+          install -m 755 build/sdk/tests/dfm_file_read_check out/enkernel-sdk-arm64-v8a/bin/
           install -m 755 build/sdk/tests/dfm_memory_read_check out/enkernel-sdk-arm64-v8a/bin/
           install -m 755 build/sdk/tests/dfm_shared_ipc_check out/enkernel-sdk-arm64-v8a/bin/
           install -m 755 build/sdk/tests/dfm_shared_ipc_latency out/enkernel-sdk-arm64-v8a/bin/

@@ -72,13 +72,9 @@ namespace dfm {
      * No legacy caller-fd or userspace-system-call fallback. */
     long query_kgsl(dfm_kgsl_query_req& request);
 
-    /* Regular-file INFO/PREAD/SEEK through an existing target PID/FD. No local
-     * target fd, reopen, path proxy, process mutation or userspace fallback. The
-     * kernel pins one file per request and never changes its offset. SEEK only
-     * computes SET/CUR/END offsets; DATA/HOLE report EOPNOTSUPP. Return 0 requires
-     * checking positive out_errno; negative returns are infrastructure errors.
-     * See dfm_file_query_req for bounds, concurrency and SEEK_CUR semantics. */
-    long query_file(dfm_file_query_req& request);
+    /* File I/O ABI 2; negative infrastructure status, positive out_errno.
+     * READ accepts absolute paths or a pinned SOURCE_FD, using NONOTIFY open. */
+    long read_file(dfm_file_io_req& request);
 
     bool hwb_info(dfm_hwb_info_req& out);
     bool hwb_slots(int targetTid, dfm_hwb_slots_req& out);
@@ -107,8 +103,8 @@ namespace dfm {
                       uint64_t* overflow = nullptr, uint64_t* captured = nullptr);
     bool udp_cap_stop();
 
-    /* Bounded /data/adb proxy for existing regular files, with fsnotify file
-     * events suppressed. Pass flags = 0 for writes. CREATE/TRUNCATE return
+    /* Absolute-path NONOTIFY reads; writes retain the /data/adb leaf limit.
+     * No read byte-count ceiling. Pass flags = 0 for writes. CREATE/TRUNCATE return
      * -EOPNOTSUPP via last_ioctl_result(). Short overwrites retain the tail. */
     bool file_read(const char* path, void* buf, size_t size, size_t& out_size,
                    uint64_t offset = 0, uint64_t* out_file_size = nullptr);

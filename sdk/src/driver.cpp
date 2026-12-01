@@ -8,6 +8,8 @@
 #include <cstring>
 #include <limits>
 
+static_assert(sizeof(dfm_file_io_req) == 360U);
+static_assert(offsetof(dfm_file_io_req, abi_version) == 304U);
 static_assert(sizeof(dfm_kgsl_syncsource_peek_req) == 32U);
 static_assert(sizeof(dfm_kgsl_query_req) == 120U);
 static_assert(offsetof(dfm_kgsl_query_req, excluded_ids) == 32U);
@@ -25,12 +27,6 @@ static_assert(sizeof(mem_process_mem_arm_req) == 40U);
 static_assert(sizeof(mem_query_signal_req) == 72U);
 static_assert(offsetof(mem_query_signal_req, out_alt_sp) == 48U);
 static_assert(offsetof(mem_query_mapping_req, out_phys_addr) == 16U);
-static_assert(sizeof(dfm_file_io_req) == 304U);
-static_assert(sizeof(dfm_file_query_req) == 120U);
-static_assert(offsetof(dfm_file_query_req, buf) == 16U);
-static_assert(offsetof(dfm_file_query_req, offset) == 32U);
-static_assert(offsetof(dfm_file_query_req, out_size) == 48U);
-static_assert(offsetof(dfm_file_query_req, reserved) == 104U);
 static_assert(sizeof(dfm_sf_groups_req) == 32U);
 static_assert(DFM_PTE_ABI_VERSION == 2U);
 static_assert(offsetof(dfm_pte_record, q) == 304U);
@@ -399,48 +395,19 @@ namespace dfm {
         return true;
     }
 
-    long query_file(dfm_file_query_req& req) {
-        req.abi_version = DFM_FILE_QUERY_ABI_VERSION;
-        req.out_size = req.out_file_size = req.out_position = 0;
-        req.out_inode = req.out_device = req.out_mode = 0;
-        req.out_result = req.out_errno = 0;
-        if (g_fd < 0)
-            return -EBADF;
-        if (req.pid <= 0 || req.target_fd > INT32_MAX || req.flags ||
-            req.reserved[0] || req.reserved[1])
-            return -EINVAL;
-        switch (req.op) {
-        case DFM_FILE_QUERY_INFO:
-            if (req.offset || req.whence || req.buf || req.size)
-                return -EINVAL;
-            break;
-        case DFM_FILE_QUERY_PREAD:
-            if (req.offset < 0 || req.whence || !req.size)
-                return -EINVAL;
-            if (req.size > DFM_FILE_QUERY_MAX_READ)
-                return -E2BIG;
-            if (req.size > uint64_t(INT64_MAX) - uint64_t(req.offset))
-                return -EOVERFLOW;
-            if (!req.buf)
-                return -EFAULT;
-            break;
-        case DFM_FILE_QUERY_SEEK:
-            if (req.buf || req.size || req.whence > 4U)
-                return -EINVAL;
-            break;
-        default:
-            return -EINVAL;
-        }
-        const uint32_t op = req.op;
-        const long result = call_ioctl(g_fd, DFM_FILE_IOC_QUERY_FD, (long)&req);
-        if (result < 0)
-            return result;
-        if (result != 0 || req.abi_version != DFM_FILE_QUERY_ABI_VERSION ||
-            req.op != op || req.out_errno < 0 || req.out_errno > 4095 ||
-            req.out_size > req.size || req.out_result < 0 ||
-            (op != DFM_FILE_QUERY_PREAD && req.out_size) ||
-            (op != DFM_FILE_QUERY_SEEK && req.out_result))
-            return -EPROTO;
+    long read_file(dfm_file_io_req& req) {
+        req.abi_version = DFM_FILE_IO_ABI_VERSION;
+        req.out_size=req.out_file_size=req.out_position=req.out_inode=req.out_device=req.out_max_offset=0;
+        req.out_mode=req.out_access=req.out_errno=0;
+        if(g_fd<0)return -EBADF;
+        const auto input=req;
+        const long status=call_ioctl(g_fd,DFM_FILE_IOC_READ,(long)&req);
+        if(status<0)return status;
+        if(status || req.abi_version!=DFM_FILE_IO_ABI_VERSION || req.flags!=input.flags ||
+           req.pid!=input.pid || req.target_fd!=input.target_fd || req.buf!=input.buf ||
+           req.size!=input.size || req.offset!=input.offset || req.reserved ||
+           memcmp(req.path,input.path,sizeof(req.path)) || req.out_size>input.size ||
+           req.out_errno<0 || req.out_errno>4095 || (req.out_access&~7U))return -EPROTO;
         return 0;
     }
 
@@ -642,7 +609,6 @@ namespace dfm {
         if (out_file_size)
             *out_file_size = 0;
         if (g_fd < 0 || !path || !*path || !buf || size == 0 ||
-            size > DFM_FILE_IO_MAX ||
             strnlen(path, DFM_FILE_PATH_MAX) >= DFM_FILE_PATH_MAX)
             return false;
 
@@ -651,7 +617,8 @@ namespace dfm {
         req.buf = reinterpret_cast<uint64_t>(buf);
         req.size = size;
         req.offset = offset;
-        g_last_ioctl_result = call_ioctl(g_fd, DFM_FILE_IOC_READ, (long)&req);
+        g_last_ioctl_result = read_file(req);
+        if (!g_last_ioctl_result && req.out_errno) g_last_ioctl_result=-req.out_errno;
         if (g_last_ioctl_result < 0 || req.out_size > size)
             return false;
 
@@ -673,6 +640,7 @@ namespace dfm {
             return false;
 
         dfm_file_io_req req{};
+        req.abi_version=DFM_FILE_IO_ABI_VERSION;
         strncpy(req.path, path, sizeof(req.path) - 1);
         req.buf = reinterpret_cast<uint64_t>(buf);
         req.size = size;

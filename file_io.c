@@ -2,6 +2,12 @@
 
 #include <linux/cred.h>
 #include <linux/err.h>
+#include <linux/fdtable.h>
+#include <linux/kdev_t.h>
+#include <linux/pid.h>
+#include <linux/rcupdate.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/init_task.h>
@@ -37,45 +43,24 @@ static struct file *(*g_dentry_open_nonotify)(const struct path *, int,
 static struct cred *g_file_cred;
 static DEFINE_MUTEX(g_file_io_lock);
 
-static bool caller_allowed(void)
-{
-    uid_t uid = __kuid_val(current_uid());
-
-    return uid == 0 || uid == 1000;
-}
-
 static bool valid_leaf_name(const char *name)
 {
     return name[0] != '\0' && !strchr(name, '/') &&
            strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
 }
 
-/* Writes remain limited to direct /data/adb children. Reads additionally
- * accept exactly one fixed intermediate directory:
- * /data/adb/model/<leaf>. */
+/* Only writes retain the historical /data/adb leaf restriction. */
 static int validate_path(struct dfm_file_io_req *req, bool writing,
                          bool *model_path)
 {
     const char *path;
     const char *name;
     size_t prefix_len = sizeof(DFM_FILE_PREFIX) - 1;
-    size_t model_prefix_len = sizeof(DFM_MODEL_PREFIX) - 1;
 
-    if (model_path)
-        *model_path = false;
-
-    if (!memchr(req->path, '\0', sizeof(req->path)))
-        return -ENAMETOOLONG;
-
+    if (model_path) *model_path = false;
+    if (!memchr(req->path, '\0', sizeof(req->path))) return -ENAMETOOLONG;
     path = req->path;
-    if (!writing && strncmp(path, DFM_MODEL_PREFIX, model_prefix_len) == 0) {
-        name = path + model_prefix_len;
-        if (!valid_leaf_name(name))
-            return -EACCES;
-        if (model_path)
-            *model_path = true;
-        return 0;
-    }
+    if (!writing) return path[0] == '/' ? 0 : -EINVAL;
 
     if (strncmp(path, DFM_FILE_PREFIX, prefix_len) != 0 ||
         path[prefix_len] == '\0')
@@ -87,93 +72,54 @@ static int validate_path(struct dfm_file_io_req *req, bool writing,
     return 0;
 }
 
-static int validate_model_directory(void)
-{
-    struct path path;
-    int ret;
-
-    /* A path lookup validates the directory without opening a second file.
-     * Leaving LOOKUP_FOLLOW clear rejects a symlink at the final component. */
-    ret = kern_path(DFM_MODEL_ROOT, 0, &path);
-    if (ret)
-        return ret;
-    ret = S_ISDIR(d_inode(path.dentry)->i_mode) ? 0 : -EACCES;
-    path_put(&path);
-    return ret;
-}
-
 static int validate_buffer(const struct dfm_file_io_req *req, bool writing)
 {
-    if (req->size > DFM_FILE_IO_MAX)
+    if (writing && req->size > DFM_FILE_IO_MAX)
         return -E2BIG;
-    if (!writing && req->size == 0)
-        return -EINVAL;
     if (req->offset > LLONG_MAX ||
         req->size > (uint64_t)LLONG_MAX - req->offset)
         return -EOVERFLOW;
     if (req->size != 0 &&
         (req->buf == 0 ||
-         !access_ok((void __user *)(unsigned long)req->buf,
+         !access_ok(u64_to_user_ptr(req->buf),
                     (size_t)req->size)))
         return -EFAULT;
     return 0;
+}
+
+static struct file *open_resolved_file(const struct path *resolved, int flags)
+{
+    struct inode *inode = d_inode(resolved->dentry);
+    int mask = MAY_WRITE, ret;
+    /* Read has no extra inode-type or permission prechecks. WRITE retains them. */
+    if ((flags & O_ACCMODE) != O_RDONLY) {
+        if (!S_ISREG(inode->i_mode)) return ERR_PTR(-EINVAL);
+        if (IS_APPEND(inode) || IS_IMMUTABLE(inode)) return ERR_PTR(-EPERM);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+        ret = inode_permission(mnt_idmap(resolved->mnt), inode, mask);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+        ret = inode_permission(mnt_user_ns(resolved->mnt), inode, mask);
+#else
+        ret = inode_permission(inode, mask);
+#endif
+        if (ret) return ERR_PTR(ret);
+    }
+#ifdef __FMODE_NONOTIFY
+    return dentry_open(resolved, flags | __FMODE_NONOTIFY, current_cred());
+#else
+    if (!g_dentry_open_nonotify) return ERR_PTR(-EOPNOTSUPP);
+    return g_dentry_open_nonotify(resolved, flags, current_cred());
+#endif
 }
 
 static struct file *open_config_file(const char *path, int flags)
 {
     struct path resolved;
     struct file *file;
-    struct inode *inode;
-    int mask = (flags & O_ACCMODE) == O_RDONLY ? MAY_READ : MAY_WRITE;
-    int ret;
-
-    /* Resolve an existing inode and check its type before any open callback.
-     * kern_path without LOOKUP_FOLLOW retains the final-symlink restriction.
-     * The path reference pins the same inode through dentry_open. */
-    ret = kern_path(path, 0, &resolved);
-    if (ret)
-        return ERR_PTR(ret);
-    inode = d_inode(resolved.dentry);
-    if (S_ISLNK(inode->i_mode)) {
-        file = ERR_PTR(-ELOOP);
-        goto out;
-    }
-    if (!S_ISREG(inode->i_mode)) {
-        file = ERR_PTR(-EINVAL);
-        goto out;
-    }
-
-    /* dentry_open expects its caller to check inode access. Keep the normal
-     * DAC/LSM and append-only/immutable checks with the proxy credentials. */
-    if ((mask & MAY_WRITE) && (IS_APPEND(inode) || IS_IMMUTABLE(inode))) {
-        file = ERR_PTR(-EPERM);
-        goto out;
-    }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    ret = inode_permission(mnt_idmap(resolved.mnt), inode, mask);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-    ret = inode_permission(mnt_user_ns(resolved.mnt), inode, mask);
-#else
-    ret = inode_permission(inode, mask);
-#endif
-    if (ret) {
-        file = ERR_PTR(ret);
-        goto out;
-    }
-
-    /* NONOTIFY must be present before opening, including permission events.
-     * filp_open strips the internal flag. Setting f_mode after opening would
-     * already have allowed open notifications on newer kernels. */
-#ifdef __FMODE_NONOTIFY
-    file = dentry_open(&resolved, flags | __FMODE_NONOTIFY, current_cred());
-#else
-    if (!g_dentry_open_nonotify) {
-        file = ERR_PTR(-EOPNOTSUPP);
-        goto out;
-    }
-    file = g_dentry_open_nonotify(&resolved, flags, current_cred());
-#endif
-out:
+    int ret = kern_path(path, (flags & O_ACCMODE) == O_RDONLY ? LOOKUP_FOLLOW : 0, &resolved);
+    if (ret) return ERR_PTR(ret);
+    if ((flags & O_ACCMODE) != O_RDONLY && S_ISLNK(d_inode(resolved.dentry)->i_mode)) file = ERR_PTR(-ELOOP);
+    else file = open_resolved_file(&resolved, flags);
     path_put(&resolved);
     return file;
 }
@@ -186,90 +132,157 @@ static long copy_result_to_user(void __user *arg,
     return 0;
 }
 
+static struct file *target_file(int pid, unsigned int fd)
+{
+    struct task_struct *task;
+    struct file *file = NULL;
+    struct files_struct *files;
+    struct fdtable *table;
+    int ret;
+
+    rcu_read_lock();
+    task = pid_task(find_vpid(pid), PIDTYPE_PID);
+    if (task)
+        get_task_struct(task);
+    rcu_read_unlock();
+    if (!task)
+        return ERR_PTR(-ESRCH);
+
+    /* Match KGSL_QUERY's delegated driver-fd authorization and locked lookup.
+     * Never refcount a file from a lockless, potentially recycled fdtable slot. */
+    ret = mutex_lock_killable(&task->signal->cred_guard_mutex);
+    if (ret)
+        goto out;
+    ret = -EBADF;
+    task_lock(task);
+    files = task->files;
+    if (files) {
+        spin_lock(&files->file_lock);
+        table = files_fdtable(files);
+        if (fd < table->max_fds) {
+            file = rcu_dereference_raw(table->fd[fd]);
+            if (file)
+                get_file(file);
+        }
+        spin_unlock(&files->file_lock);
+    } else {
+        ret = -ESRCH;
+    }
+    task_unlock(task);
+    mutex_unlock(&task->signal->cred_guard_mutex);
+out:
+    put_task_struct(task);
+    return file ? file : ERR_PTR(ret);
+}
+
+static void clear_read_output(struct dfm_file_io_req *req)
+{
+    req->out_size = req->out_file_size = req->out_position = 0;
+    req->out_inode = req->out_device = req->out_max_offset = 0;
+    req->out_mode = req->out_access = req->out_errno = 0;
+}
+
+static int validate_read_request(struct dfm_file_io_req *req)
+{
+    bool info = req->flags & DFM_FILE_READ_INFO;
+    if (req->abi_version != DFM_FILE_IO_ABI_VERSION || req->reserved ||
+        (req->flags & ~(DFM_FILE_READ_INFO | DFM_FILE_READ_SOURCE_FD))) return -EINVAL;
+    if (info && (req->size || req->buf || req->offset)) return -EINVAL;
+    if (req->flags & DFM_FILE_READ_SOURCE_FD) {
+        if (req->pid <= 0 || req->target_fd > INT_MAX ||
+            memchr_inv(req->path, 0, sizeof(req->path))) return -EINVAL;
+    } else {
+        int ret;
+        if (req->pid || req->target_fd) return -EINVAL;
+        ret = validate_path(req, false, NULL);
+        if (ret) return ret;
+    }
+    return validate_buffer(req, false);
+}
+
+static void sample_file(struct dfm_file_io_req *req, struct file *file)
+{
+    struct inode *inode = file_inode(file);
+    mutex_lock(&file->f_pos_lock);
+    req->out_position = file->f_pos;
+    mutex_unlock(&file->f_pos_lock);
+    req->out_file_size = i_size_read(inode);
+    req->out_inode = inode->i_ino;
+    req->out_device = new_encode_dev(inode->i_sb->s_dev);
+    req->out_mode = inode->i_mode;
+    req->out_max_offset = inode->i_sb->s_maxbytes;
+    req->out_access = ((file->f_mode & FMODE_READ) ? DFM_FILE_ACCESS_READ : 0) |
+        ((file->f_mode & FMODE_PREAD) ? DFM_FILE_ACCESS_PREAD : 0) |
+        ((file->f_mode & FMODE_LSEEK) ? DFM_FILE_ACCESS_SEEK : 0);
+}
+
 long dfm_file_read(void __user *arg)
 {
     struct dfm_file_io_req req;
-    const struct cred *old_cred;
-    struct file *file = NULL;
-    char *buffer = NULL;
+    const struct cred *saved;
+    struct file *target = NULL, *file = NULL;
+    void *buffer = NULL;
     loff_t pos;
-    uint64_t done = 0;
-    bool model_path = false;
+    u64 done = 0;
     long ret;
-
-    if (copy_from_user(&req, arg, sizeof(req)))
-        return -EFAULT;
-    req.out_size = 0;
-    req.out_file_size = 0;
-
-    if (!caller_allowed())
-        return -EACCES;
-    if (req.flags != 0 || req.reserved != 0)
-        return -EINVAL;
-    ret = validate_path(&req, false, &model_path);
-    if (ret)
-        return ret;
-    ret = validate_buffer(&req, false);
-    if (ret)
-        return ret;
-    if (!g_file_cred)
-        return -ENODEV;
-
-    buffer = kmalloc(min_t(size_t, (size_t)req.size, PAGE_SIZE), GFP_KERNEL);
-    if (!buffer)
-        return -ENOMEM;
-
-    mutex_lock(&g_file_io_lock);
-    old_cred = override_creds(g_file_cred);
-    if (model_path) {
-        ret = validate_model_directory();
-        if (ret)
-            goto out;
-    }
-    file = open_config_file(req.path,
-                            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (IS_ERR(file)) {
-        ret = PTR_ERR(file);
-        file = NULL;
-        goto out;
-    }
-    if (!S_ISREG(file_inode(file)->i_mode)) {
-        ret = -EINVAL;
-        goto out;
-    }
-
-    req.out_file_size = (uint64_t)i_size_read(file_inode(file));
-    pos = (loff_t)req.offset;
-    while (done < req.size) {
-        size_t chunk = min_t(uint64_t, req.size - done, PAGE_SIZE);
-        ssize_t count = kernel_read(file, buffer, chunk, &pos);
-
-        if (count < 0) {
-            ret = count;
-            goto out;
+    if (copy_from_user(&req, arg, sizeof(req))) return -EFAULT;
+    clear_read_output(&req);
+    ret = validate_read_request(&req);
+    if (ret) goto reply;
+    if (!g_file_cred) { ret = -ENODEV; goto reply; }
+    if (req.flags & DFM_FILE_READ_SOURCE_FD) {
+        target = target_file(req.pid, req.target_fd);
+        if (IS_ERR(target)) {
+            ret = PTR_ERR(target); target = NULL;
+            if (ret == -EBADF) { req.out_errno = EBADF; ret = 0; }
+            goto reply;
         }
-        if (count == 0)
-            break;
-        if (copy_to_user((char __user *)(unsigned long)(req.buf + done),
-                         buffer, count)) {
-            ret = -EFAULT;
-            goto out;
+        sample_file(&req, target);
+        if (req.flags & DFM_FILE_READ_INFO) { ret = 0; goto cleanup; }
+    }
+    saved = override_creds(g_file_cred);
+    file = target ? open_resolved_file(&target->f_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) :
+        open_config_file(req.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (IS_ERR(file)) {
+        req.out_errno = -PTR_ERR(file); file = NULL; ret = 0; goto restore;
+    }
+    if (!target) sample_file(&req, file);
+    /* Opening may run filesystem callbacks, but no target flags/private state
+     * or f_pos are ever mutated; the separate file already has NONOTIFY. */
+    if ((req.flags & DFM_FILE_READ_INFO) || !req.size) { ret = 0; goto restore; }
+    buffer = kmalloc(PAGE_SIZE, GFP_KERNEL);
+    if (!buffer) { ret = -ENOMEM; goto restore; }
+    pos = req.offset;
+    ret = 0;
+    while (done < req.size) {
+        size_t chunk = min_t(u64, req.size - done, PAGE_SIZE);
+        ssize_t count;
+        if (signal_pending(current)) { ret = -EINTR; break; }
+        count = kernel_read(file, buffer, chunk, &pos);
+        if (count < 0) { req.out_errno = -count; break; }
+        if (!count) break;
+        if ((size_t)count > chunk) { ret = -EIO; break; }
+        if (copy_to_user(u64_to_user_ptr(req.buf + done), buffer, count)) {
+            ret = -EFAULT; break;
         }
         done += count;
+        if ((size_t)count < chunk) break;
+        cond_resched();
     }
-
-    req.out_size = done;
-    ret = 0;
-
-out:
-    if (file)
-        filp_close(file, NULL);
-    revert_creds(old_cred);
-    mutex_unlock(&g_file_io_lock);
+    if (!ret && !req.out_errno) req.out_size = done;
+restore:
+    if (file) filp_close(file, NULL);
+    revert_creds(saved);
+cleanup:
+    if (target) fput(target);
     kfree(buffer);
-    if (ret)
-        return ret;
-    return copy_result_to_user(arg, &req);
+reply:
+    if (ret || req.out_errno) {
+        int error = req.out_errno;
+        clear_read_output(&req); req.out_errno = error;
+    }
+    if (copy_to_user(arg, &req, sizeof(req))) return -EFAULT;
+    return ret;
 }
 
 long dfm_file_write(void __user *arg)
@@ -288,9 +301,10 @@ long dfm_file_write(void __user *arg)
     req.out_size = 0;
     req.out_file_size = 0;
 
-    if (!caller_allowed())
+    if (__kuid_val(current_uid()) != 0 && __kuid_val(current_uid()) != 1000)
         return -EACCES;
-    if ((req.flags & ~DFM_FILE_WRITE_FLAGS) != 0 || req.reserved != 0)
+    if (req.abi_version != DFM_FILE_IO_ABI_VERSION || req.pid || req.target_fd ||
+        (req.flags & ~DFM_FILE_WRITE_FLAGS) != 0 || req.reserved != 0)
         return -EINVAL;
     /* Creation and truncation emit inode/directory events independently of
      * the file's NONOTIFY mode. Reject them before lookup or mutation. */
@@ -331,7 +345,7 @@ long dfm_file_write(void __user *arg)
         ssize_t count;
 
         if (copy_from_user(buffer,
-                           (char __user *)(unsigned long)(req.buf + done),
+                           u64_to_user_ptr(req.buf + done),
                            chunk)) {
             ret = -EFAULT;
             goto out;

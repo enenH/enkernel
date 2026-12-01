@@ -60,7 +60,7 @@
 #define UDP_IOC_BIND_FD           _IOWR('D', 41, struct udp_cap_bind_req)
 #define MEM_IOC_CAPABILITIES      _IOWR('D', 42, struct dfm_capabilities_req)
 #define UDP_IOC_READ_V2           _IOWR('D', 44, struct udp_cap_read_v2_req)
-#define DFM_FILE_IOC_QUERY_FD     _IOWR('D', 45, struct dfm_file_query_req)
+/* ioctl number 45 is retired and must not be reused. */
 #define DFM_IOCTL_PTE_INFO       _IOWR('D', 46, struct dfm_pte_info_req)
 #define DFM_IOCTL_PTE_SET        _IOW('D', 47, struct dfm_pte_set_req)
 #define DFM_IOCTL_PTE_READ       _IOWR('D', 48, struct dfm_pte_read_req)
@@ -71,7 +71,7 @@
 #define DFM_CAP_FUTEX_THREADS    (1ULL << 0)
 #define DFM_CAP_UDP_SOCKET_BIND  (1ULL << 1)
 #define DFM_CAP_UDP_CAPTURE_V2   (1ULL << 2)
-#define DFM_CAP_FILE_QUERY_FD    (1ULL << 3)
+#define DFM_CAP_FILE_READ_V2     (1ULL << 6) /* bit 3 retired */
 #define DFM_CAP_SENSOR_SYSTEMUI  (1ULL << 4)
 #define DFM_CAP_PTE_EXEC         (1ULL << 5)
 #define DFM_CAP_REQUIRED (DFM_CAP_FUTEX_THREADS | DFM_CAP_UDP_SOCKET_BIND | DFM_CAP_UDP_CAPTURE_V2)
@@ -184,50 +184,6 @@ struct dfm_pte_rules_req {
     uint32_t abi_version, flags;
     uint64_t generation, rules;
     uint32_t count, reserved;
-};
-
-/* Read-only regular-file operations addressed by target PID/FD. The driver fd
- * grants access, as for KGSL_QUERY. One file reference pins the lookup for each
- * request; calls are not a cross-call snapshot and fd numbers can be reused.
- * No local fd is installed, no pathname is supplied, and target f_pos is never
- * changed (not even temporarily). The target file is never reopened. Reads
- * use its open flags/private state; filesystem access/atime effects may
- * occur. File-operation errors are not retried through a pathname.
- *
- * INFO: offset/whence/buf/size must be zero.
- * PREAD: offset >= 0, size 1..MAX_READ, whence zero. Short reads/EOF succeed.
- * SEEK: compute a virtual offset for Linux SEEK_SET/CUR/END (0..2), bounded
- *       by zero and the filesystem's s_maxbytes. CUR/END use sampled target
- *       position/size, not a prior query. No filesystem llseek callback runs;
- *       filesystem-private seek rules are not emulated. DATA/HOLE (3..4)
- *       return EOPNOTSUPP without inspecting extents or reading data.
- * PREAD/SEEK require FMODE_PREAD/FMODE_LSEEK respectively (otherwise ESPIPE);
- * write-only/O_PATH descriptors return EBADF for either operation.
- * All flags/reserved/unused inputs must be zero. Outputs are cleared per call.
- * ioctl < 0: malformed request, transport, task lookup or allocation failure.
- * ioctl == 0: inspect positive out_errno for a file-operation error; outputs
- *             are valid only when out_errno == 0. PREAD bytes beyond out_size
- *             are unspecified. No bytes are copied on a file-operation error.
- * ENOTTY from ioctl means this ABI is unavailable; no userspace fallback.
- */
-#define DFM_FILE_QUERY_ABI_VERSION 1U
-#define DFM_FILE_QUERY_INFO  1U
-#define DFM_FILE_QUERY_PREAD 2U
-#define DFM_FILE_QUERY_SEEK  3U
-#define DFM_FILE_QUERY_MAX_READ (1024U * 1024U)
-struct dfm_file_query_req {
-    uint32_t abi_version, op;
-    int32_t pid;
-    uint32_t target_fd;
-    uint64_t buf, size;
-    int64_t offset;
-    uint32_t whence, flags;
-    uint64_t out_size;
-    int64_t out_result; /* SEEK result; zero for INFO/PREAD */
-    uint64_t out_file_size, out_position, out_inode, out_device;
-    uint32_t out_mode; /* Linux st_mode bits */
-    int32_t out_errno;
-    uint64_t reserved[2];
 };
 
 #define DFM_FUTEX_ABI_VERSION 1U
@@ -794,33 +750,39 @@ struct dfm_hwb_read_req {
     uint64_t out_size;
 };
 
-/* Bounded kernel-side file proxy for data that a confined process (notably
- * SurfaceFlinger) cannot access directly. The kernel accepts root/system UID
- * callers and regular files directly below /data/adb. READ additionally
- * accepts /data/adb/model/<single-leaf>; WRITE never does. Final symlinks are
- * rejected, and the fixed model path must be a directory. Its owner and
- * permission bits (including 0777) are not additional proxy restrictions.
- * Each ioctl is capped at DFM_FILE_IO_MAX bytes.
- *
- * Operations open existing regular files with fsnotify suppression for
- * OPEN/ACCESS/MODIFY/CLOSE and file permission events. CREATE and TRUNCATE
- * return -EOPNOTSUPP before opening or changing a file. Use flags = 0 for
- * offset writes; writing beyond EOF can extend the file. A shorter overwrite
- * retains the existing tail. Vendor kernels without nonotify-open support
- * return -EOPNOTSUPP. Filesystem-specific side effects and independent accesses
- * by other tasks are outside this file-event suppression contract.
- *
- * READ returns short success at EOF.  WRITE succeeds only after the entire
- * buffer has been written.  out_file_size is sampled while the file is open. */
+/* File I/O ABI 2. READ accepts any absolute path, or SOURCE_FD with a PID/fd.
+ * SOURCE_FD pins that descriptor's f_path and opens a separate NONOTIFY file;
+ * it does not read the original open description or change its cursor.
+ * No custom read UID, inode type, DAC precheck or byte-count ceiling. Normal
+ * dentry_open/kernel_read VFS/LSM/file-operation errors still apply. Reads
+ * stream PAGE_SIZE chunks, honor signals, and never allocate size bytes.
+ * INFO samples metadata only. SEEK is a userspace private-cursor operation.
+ * Positive out_errno describes file-operation errors; negative ioctl results
+ * describe invalid requests, task lookup, transport/allocation/copy failures.
+ * On a mid-stream error, bytes may already have been copied but out_size is 0;
+ * callers must discard output. EOF/short reads return successfully.
+ * WRITE retains its existing /data/adb leaf and size restrictions, flags=0.
+ * CREATE/TRUNCATE are unsupported. Neither interface promises no filesystem
+ * side effects: only fsnotify file events from this open/read/close are suppressed.
+ */
+#define DFM_FILE_IO_ABI_VERSION 2U
+#define DFM_FILE_READ_INFO      (1U << 8)
+#define DFM_FILE_READ_SOURCE_FD (1U << 9)
+#define DFM_FILE_ACCESS_READ    (1U << 0)
+#define DFM_FILE_ACCESS_PREAD   (1U << 1)
+#define DFM_FILE_ACCESS_SEEK    (1U << 2)
 struct dfm_file_io_req {
     char     path[DFM_FILE_PATH_MAX];
-    uint64_t buf;            /* userland buffer pointer */
-    uint64_t size;           /* requested byte count */
-    uint64_t offset;         /* absolute file offset */
-    uint64_t out_size;       /* bytes transferred */
-    uint64_t out_file_size;  /* regular-file size after the operation */
-    uint32_t flags;          /* DFM_FILE_WRITE_*; must be zero for READ */
-    uint32_t reserved;
+    uint64_t buf, size, offset;
+    uint64_t out_size, out_file_size;
+    uint32_t flags, reserved;
+    uint32_t abi_version;
+    int32_t  pid;             /* SOURCE_FD only; otherwise zero */
+    uint32_t target_fd;       /* SOURCE_FD only; path must then be all zero */
+    uint32_t out_mode;
+    uint64_t out_inode, out_device, out_position, out_max_offset;
+    uint32_t out_access;
+    int32_t  out_errno;
 };
 
 /* Add the two fixed Android supplementary groups needed by the injected
