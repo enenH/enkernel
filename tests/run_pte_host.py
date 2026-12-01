@@ -18,13 +18,10 @@ def section(start, end):
 
 source = section('struct pte_page {', 'static DEFINE_MUTEX(control_lock);')
 source += '\ntypedef unsigned long pte_step_esr_t;\nstatic struct pte_session *session;\n'
-source += section('static int set_armed(', 'static int set_brk_mapping(')
-source += '\nstatic int brk_srcu;\n'
-source += '\nstatic int set_brk_mapping(struct mm_struct *mm, struct pte_page *p, bool shadow) { (void)mm; (void)p; (void)shadow; return 0; }\n'
-source += section('static void disarm_page(', 'static void disable_local_step(')
+source += section('static int set_armed(', 'static void disable_local_step(')
 source += section('static void finish_step(', '/* PTE_STEP_ROUTER_END */')
 source += section('/* PTE_STEP_REGISTRATION_BEGIN */', '/* PTE_STEP_REGISTRATION_END */')
-source += section('/* Called in the user-fault task context', 'static int pte_brk_handler(')
+source += section('/* Called in the user-fault task context', '#define FAULT_WRAPPER')
 source += section('static void cancel_current(', 'static void task_fork(')
 source += section('static int invalidate_start(', 'static __nocfi bool may_access(')
 source += section('long dfm_pte_read(', 'void dfm_pte_exit(')

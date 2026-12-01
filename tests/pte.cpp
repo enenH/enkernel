@@ -75,25 +75,7 @@ static int run() {
         auto fn = reinterpret_cast<uint64_t (*)(uint64_t, const VectorImage*, VectorImage*)>(code);
         for (unsigned batch = 0; batch < 6; ++batch) {
             for (uint64_t i = 0; i < 100; ++i) {
-                if (batch == 5 && i == 0) {
-                    const pid_t probe = fork();
-                    if (probe < 0) _exit(5);
-                    if (probe == 0) {
-                        const auto inherited = *reinterpret_cast<volatile const uint32_t*>(
-                            static_cast<const char*>(code) + point_offset);
-                        _exit(inherited == 0x91000400U ? 0 : 6);
-                    }
-                    int child_status = 0;
-                    if (waitpid(probe, &child_status, 0) != probe ||
-                        !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0)
-                        _exit(7);
-                }
                 const auto in = vector_image(batch, i); VectorImage returned{};
-                if (batch == 5) {
-                    const auto direct = *reinterpret_cast<volatile const uint32_t*>(
-                        static_cast<const char*>(code) + point_offset);
-                    if (direct != (0xd4200000U | (0xDFA1U << 5))) _exit(4);
-                }
                 auto expected=in;uint64_t expected_result=i+1;
                 if (batch==2 || batch==3) {
                     const auto r=write_rule(0, batch);
@@ -119,7 +101,7 @@ static int run() {
     require(raw_invalid(bad), "invalid ABI rejected by kernel");
     bad.abi_version = 1;
     require(raw_invalid(bad), "old GPR-only ABI rejected rather than misdecoded");
-    bad.abi_version = DFM_PTE_ABI_VERSION; bad.flags = 0x80000000U;
+    bad.abi_version = DFM_PTE_ABI_VERSION; bad.flags = 1;
     require(raw_invalid(bad), "reserved flags rejected by kernel");
     require(dfm::pte_set(child, &address, 1) == 0, "set PTE breakpoint");
     require(dfm::pte_set(child, &address, 1) == -EALREADY, "owned session not replaced");
@@ -152,27 +134,14 @@ static int run() {
         require(std::memcmp(code, dfm_pte_vector_begin, code_bytes) == 0, "original instructions unchanged");
     }
     require(dfm::pte_clear() == 0 && dfm::pte_clear() == 0, "idempotent clear");
-    require(dfm::pte_set(child, &address, 1, DFM_PTE_SET_BRK_SHADOW) == 0,
-            "set BRK shadow backend");
-    uint32_t original_word = 0, observed_word = 0;
-    std::memcpy(&original_word, static_cast<const char*>(code) + point_offset,
-                sizeof(original_word));
-    require(original_word == 0x91000400U, "original ADD-immediate fixture");
-    require(dfm::read_memory(child, address, &observed_word, sizeof(observed_word)) &&
-            observed_word == original_word, "controlled read returns original instruction");
-    require(kill(child, SIGCONT) == 0, "resume child with BRK shadow"); wait_stopped(child);
-    require(dfm::pte_read(*out) == 0 && out->total_hits == 100 && out->last_error == 0,
-            "BRK shadow emulates 100 ADD-immediate hits");
-    require(dfm::read_memory(child, address, &observed_word, sizeof(observed_word)) &&
-            observed_word == original_word, "controlled process-memory read returns original sidecar");
-    require(dfm::pte_clear() == 0, "clear BRK shadow backend");
-    require(kill(child, SIGCONT) == 0, "finish child");
+    require(kill(child, SIGCONT) == 0, "resume after clear"); wait_stopped(child);
     require(dfm::pte_read(*out) == -ENOENT, "clear removes session");
+    require(kill(child, SIGCONT) == 0, "finish child");
     int status = 0;
     require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
             "native execution preserved after clear");
     cleanup.pid = -1;
-    std::puts("DFM_PTE_DEVICE_PASS: UXN GPR/FPSIMD and persistent rules; BRK shadow ADD emulation, direct target-read and controlled original-read checks");
+    std::puts("DFM_PTE_DEVICE_PASS: GPR/FPSIMD, 200 autonomous masked writes, replacement/removal, pre-write snapshots and native results");
     return 0;
 }
 int main() { try { return run(); } catch (const std::exception&) { return 1; } }

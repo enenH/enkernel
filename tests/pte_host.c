@@ -89,11 +89,11 @@ static int register_kprobe(struct kprobe *probe)
 static void unregister_kprobe(struct kprobe *probe) { assert(probe == &softstep_probe); ++unregistrations; }
 #endif
 static struct task_struct *current;
-static int patch_srcu, brk_srcu, srcu_readers, syncs, brk_syncs, bh_depth, flush_calls, update_calls;
+static int patch_srcu, srcu_readers, syncs, bh_depth, flush_calls, update_calls;
 static void (*on_sync)(void);
 static int srcu_read_lock(int *s) { (void)s; ++srcu_readers; return 0; }
 static void srcu_read_unlock(int *s, int index) { (void)s; (void)index; assert(srcu_readers); --srcu_readers; }
-static void synchronize_srcu(int *s) { (void)s; assert(!srcu_readers); if (s == &brk_srcu) { ++brk_syncs; return; } ++syncs; if(on_sync)on_sync(); }
+static void synchronize_srcu(int *s) { (void)s; assert(!srcu_readers); ++syncs; if(on_sync)on_sync(); }
 static void local_bh_disable(void) { ++bh_depth; }
 static void local_bh_enable(void) { assert(bh_depth==1); --bh_depth; }
 static int control_lock, init_user_ns;
@@ -172,7 +172,6 @@ static void unlock_pte(spinlock_t *lock) { (void)lock; }
 static void disable_local_step(struct pt_regs *r)
 { current->step = 0; r->pstate &= ~DBG_SPSR_SS; }
 static void put_page(struct page *page) { assert(page->refs > 0); --page->refs; }
-static void __free_page(struct page *page) { (void)page; }
 static void mmdrop(struct mm_struct *mm) { assert(mm->refs > 0); --mm->refs; }
 static void clear_tsk_thread_flag(struct task_struct *t, int flag)
 { assert(flag == TIF_SINGLESTEP); t->step = 0; }
@@ -453,37 +452,8 @@ static void predicate_rules(bool saved_only)
     assert(regs.regs[1]==123 && regs.regs[0]==rule.x[0]);cancel_current(&regs);
     puts("PTE X0 predicate passed: matches write, other objects unchanged, masked vectors and no-FP GPR rules");
 }
-static void test_brk_emulator(void)
-{
-    uint64_t x[31] = {0}, sp = 0, pstate = 0x12345678;
-
-    assert(dfm_pte_brk_instruction_supported(0x91000400U)); // add x0,x0,#1
-    assert(!dfm_pte_brk_instruction_supported(0xf9400020U)); // ldr x0,[x1]
-    x[0] = 41;
-    assert(dfm_pte_brk_emulate(0x91000400U, x, &sp, &pstate) == 0);
-    assert(x[0] == 42 && pstate == 0x12345678);
-
-    x[3] = 1; pstate = 0;
-    assert(dfm_pte_brk_emulate(0x71000462U, x, &sp, &pstate) == 0); // subs w2,w3,#1
-    assert(x[2] == 0 && (pstate & 0xf0000000ULL) == 0x60000000ULL);
-    x[3] = 0x80000000ULL; pstate = 0;
-    assert(dfm_pte_brk_emulate(0x71000462U, x, &sp, &pstate) == 0);
-    assert(x[2] == 0x7fffffffULL && (pstate & 0xf0000000ULL) == 0x30000000ULL);
-
-    x[3] = 0x7fffffffULL; pstate = 0;
-    assert(dfm_pte_brk_emulate(0x31000462U, x, &sp, &pstate) == 0); // adds w2,w3,#1
-    assert(x[2] == 0x80000000ULL && (pstate & 0xf0000000ULL) == 0x90000000ULL);
-
-    sp = 0x1000; pstate = 0;
-    assert(dfm_pte_brk_emulate(0x910043ffU, x, &sp, &pstate) == 0); // add sp,sp,#16
-    assert(sp == 0x1010);
-    assert(dfm_pte_brk_emulate(0xf9400020U, x, &sp, &pstate) == -EOPNOTSUPP);
-    puts("PTE BRK emulator passed: ADD/SUB immediate, W/X width, NZCV, SP and whitelist rejection");
-}
-
 int main(void)
 {
-    test_brk_emulator();
     read_snapshots();
     teardown(false, STOP_OK, false);
     teardown(true, STOP_OK, false);
@@ -535,9 +505,7 @@ int main(void)
     request.addresses[0] = 4096; request.addresses[1] = 4096; request.point_count = 2;
     assert(dfm_pte_validate(&request, 1ULL << 48) == -EEXIST);
     request.point_count = 1; assert(dfm_pte_validate(&request, 1ULL << 48) == -EINVAL);
-    request.addresses[1] = 0; request.flags = DFM_PTE_SET_BRK_SHADOW;
-    assert(dfm_pte_validate(&request, 1ULL << 48) == 0);
-    request.flags = 0x80000000U;
+    request.addresses[1] = 0; request.flags = 1;
     assert(dfm_pte_validate(&request, 1ULL << 48) == -EINVAL);
     for (unsigned i = 0; i < 200; ++i) {
         if (!i) reset();

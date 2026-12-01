@@ -96,20 +96,12 @@ struct dfm_capabilities_req {
  * using vector values. Optional file-owned rules can replace selected X/Q
  * values before the original instruction without a per-hit userspace exchange.
  * SET requires CAP_SYS_PTRACE in init_user_ns and target ptrace permission.
- * DFM_PTE_SET_BRK_SHADOW selects the optional BRK shadow backend: only
- * ADD/SUB-immediate A64 instructions are accepted and emulated; RULES are not
- * supported. The target's ordinary data load from a patched code VA sees the
- * BRK word. DFM's controlled process-memory read returns the saved original
- * bytes. Direct PFN/physical reads and kernel observers can still inspect the
- * execution shadow; this flag is not a physical-memory confidentiality boundary.
  * INFO reports runtime backend availability; the capability bit names the ABI.
  */
 #define DFM_PTE_ABI_VERSION 2U
 #define DFM_PTE_MAX_POINTS 16U
 #define DFM_PTE_MAX_RECORDS 64U
 #define DFM_PTE_MAX_STEPPERS 64U
-#define DFM_PTE_SET_BRK_SHADOW (1U << 0)
-#define DFM_PTE_INFO_BRK_SHADOW (1U << 7)
 #define DFM_PTE_INFO_AVAILABLE (1U << 0)
 #define DFM_PTE_INFO_STEP_WINDOW (1U << 1)
 #define DFM_PTE_INFO_FPSIMD (1U << 2)

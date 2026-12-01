@@ -550,8 +550,7 @@ namespace dfm {
         return ret;
     }
 
-    long pte_set(int pid, const uint64_t* addresses, size_t count,
-                 uint32_t flags) {
+    long pte_set(int pid, const uint64_t* addresses, size_t count) {
         if (g_fd < 0) return -EBADF;
         if (pid <= 0 || !addresses || !count || count > DFM_PTE_MAX_POINTS)
             return -EINVAL;
@@ -559,7 +558,6 @@ namespace dfm {
         req.abi_version = DFM_PTE_ABI_VERSION;
         req.pid = pid;
         req.point_count = static_cast<uint32_t>(count);
-        req.flags = flags;
         std::memcpy(req.addresses, addresses, count * sizeof(*addresses));
         return call_ioctl(g_fd, DFM_IOCTL_PTE_SET, (long)&req);
     }

@@ -1,49 +1,16 @@
 # Persistent PTE execution breakpoints
 
-The default backend traces ARM64 execution using a page's UXN permission and
+The optional PTE ABI traces ARM64 execution using a page's UXN permission and
 native EL0 single stepping. It records GPR and user FPSIMD state at the requested PC, runs the
 original instruction, then rearms the page automatically. It needs no hardware
-breakpoint slot and does not modify instruction bytes. An optional BRK-shadow
-backend is described below. Existing hardware breakpoint ioctls remain separate.
+breakpoint slot. It does not modify instruction bytes or redirect execution
+to an emulator/shadow page. Existing hardware breakpoint ioctls remain separate.
 
 The design was informed by lsnbm/Linux-android-arm64 at
 dc99e8dc7a228520f0dbd5cd288355dbbc17f433. That tree selects
 arm64_ptedbg-20260822-000439.h from break_point.h; its alternate arm64_ptedbg.h
 uses a different instruction-emulation path. Neither implementation or its
 emulator/mprotect interception is imported. See third-party/LsLucky-NOTICE.md.
-
-The optional `DFM_PTE_SET_BRK_SHADOW` SET flag selects a separate BRK-shadow
-backend. It creates a private executable copy for each selected page, replaces
-only configured words with a reserved BRK immediate, and emulates the saved
-instruction in the EL0 BRK hook. The current emulator intentionally accepts only
-A64 ADD/SUB-immediate encodings; unsupported instructions fail SET with
-EOPNOTSUPP before the PTE is replaced. Persistent RULES are not available on
-this backend. The normal `dfm::pte_set()` call continues to select the UXN
-backend; pass `DFM_PTE_SET_BRK_SHADOW` as the optional fourth argument to select
-BRK mode after checking `DFM_PTE_INFO_BRK_SHADOW`.
-
-This is not an I/D dual view. ARM64 stage-1 translation uses the same mapping
-for instruction fetch and a target data load from the same VA, so the target's
-ordinary read of a patched code address observes the BRK word. DFM's controlled
-process-memory read path returns the session's saved original page bytes, but
-that does not cover other read APIs. A privileged observer with page-table or
-physical-page access can inspect the execution shadow and the hook state; this
-backend provides no physical-memory confidentiality or invisibility guarantee.
-A non-KVM ARM64 QEMU smoke test on Android 6.12 exercised this backend with an
-ADD-immediate fixture: 2,304 BRK hits preserved the arithmetic result, the
-controlled memory-read path returned the original instruction word, and a
-target-side data load observed the BRK word. In that two-instruction fixture,
-median BRK-hit execution was about 45 us/call versus about 41 ns/call with no
-instrumentation; the UXN no-hit control was about 159 us/call. These TCG numbers
-are noisy and are not device or HWBP latency claims. BRK is materially cheaper
-than UXN for this measured case, but is still much slower than ordinary execution
-and has an observable exception path.
-
-The host model executes the production BRK arithmetic helper for ADD/SUB
-immediate, W/X widths, SP aliases and NZCV edge cases, and rejects loads and
-other unsupported instructions. Device tests additionally exercise a BRK-shadow
-session on the ADD fixture and compare the target's direct load with the
-controlled original-page read.
 
 ## API
 
@@ -287,8 +254,5 @@ bounded ring behavior and clear/retry. Unsupported/old modules return exit 77
 Six-KMI CI requires the native backend on every ABI and checks that 6.18 includes
 the softstep pre-handler; an unexpected fallback fails the build.
 
-Host/SDK/CI build results, QEMU runtime results and device runtime results are
-separate. The BRK-shadow path has been loaded and tested only in a modified
-Android 6.12 QEMU kernel with test-only internal exports. No Android device
-runtime result is implied. QEMU does not establish Kprobe/PAC/BTI behavior or
-physical-observer confidentiality on production devices.
+Host/SDK/CI build results and device kernel runtime results must be recorded
+separately. No successful module runtime test is implied by source compilation.

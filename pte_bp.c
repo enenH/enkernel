@@ -7,7 +7,6 @@
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/ktime.h>
-#include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/mmu_notifier.h>
 #include <linux/mutex.h>
@@ -31,9 +30,7 @@
 #include <asm/cpufeature.h>
 #include <asm/esr.h>
 #include <asm/fpsimd.h>
-#include <asm/cacheflush.h>
 #include <asm/pgtable.h>
-#include <asm/pgtable-hwdef.h>
 #include <asm/sysreg.h>
 #include "abi.h"
 #include "pte_bp.h"
@@ -54,9 +51,7 @@ struct pte_page {
     unsigned long address;
     pte_t original;
     struct page *page;
-    struct page *exec_page;
     bool valid, armed;
-    bool brk_shadow;
     unsigned int users;
 };
 struct pte_step {
@@ -68,7 +63,6 @@ struct pte_session {
     struct mm_struct *mm;
     struct mmu_notifier notifier;
     bool registered, active;
-    bool brk_shadow;
     unsigned int pages;
     struct pte_page page[DFM_PTE_MAX_POINTS];
     struct pte_step steps[DFM_PTE_MAX_STEPPERS];
@@ -84,7 +78,6 @@ static struct pte_session *session;
 static u64 generation;
 DEFINE_STATIC_SRCU(fault_srcu);
 DEFINE_STATIC_SRCU(patch_srcu);
-DEFINE_STATIC_SRCU(brk_srcu);
 
 #ifdef DFM_PTE_STEP_ESR32
 typedef unsigned int pte_step_esr_t;
@@ -122,15 +115,6 @@ static void (*update_user_fpsimd)(const struct user_fpsimd_state *);
 static void (*flush_user_fpsimd)(struct task_struct *);
 static struct tracepoint *fork_trace, *exit_trace, *sys_trace, *signal_trace;
 static bool fork_registered, exit_registered, sys_registered, signal_registered;
-static bool brk_hook_registered;
-#define DFM_PTE_BRK_IMM 0xDFA1U
-#ifdef CONFIG_ARM64_PA_BITS_52
-#define DFM_PTE_PHYS_ADDR_MASK PHYS_TO_PTE_ADDR_MASK
-#else
-#define DFM_PTE_PHYS_ADDR_MASK PTE_ADDR_LOW
-#endif
-static void (*register_brk_hook_fn)(struct break_hook *);
-static void (*unregister_brk_hook_fn)(struct break_hook *);
 
 static unsigned long symbol(const char *name)
 {
@@ -217,42 +201,10 @@ static int set_armed(struct mm_struct *mm, struct pte_page *p, bool armed)
     return 0;
 }
 
-static int set_brk_mapping(struct mm_struct *mm, struct pte_page *p, bool shadow)
-{
-    spinlock_t *lock;
-    pte_t *ptep, now, next;
-    unsigned long expected_pfn, replacement_pfn;
-
-    if (!p->valid || !p->brk_shadow || !p->exec_page)
-        return -EINVAL;
-    ptep = lock_pte(mm, p->address, &lock);
-    if (!ptep)
-        return -ESTALE;
-    now = READ_ONCE(*ptep);
-    expected_pfn = shadow ? page_to_pfn(p->page) : page_to_pfn(p->exec_page);
-    replacement_pfn = shadow ? page_to_pfn(p->exec_page) : page_to_pfn(p->page);
-    if (!pte_present(now) || pte_pfn(now) != expected_pfn ||
-        ((pte_val(now) ^ pte_val(p->original)) &
-         ~(DFM_PTE_PHYS_ADDR_MASK | PTE_AF | PTE_DIRTY))) {
-        unlock_pte(lock);
-        return -ESTALE;
-    }
-    next = pfn_pte(replacement_pfn,
-                   __pgprot(pte_val(now) & ~DFM_PTE_PHYS_ADDR_MASK));
-    set_pte_at(mm, p->address, ptep, next);
-    invalidate_tlb(p->address);
-    p->armed = shadow;
-    unlock_pte(lock);
-    return 0;
-}
-
 static void disarm_page(struct pte_session *s, unsigned int index, int error)
 {
     struct pte_page *p = &s->page[index];
-    if (p->valid && p->brk_shadow)
-        set_brk_mapping(s->mm, p, false);
-    else if (p->valid && p->armed)
-        set_armed(s->mm, p, false);
+    if (p->valid && p->armed) set_armed(s->mm, p, false);
     p->valid = false;
     p->armed = false;
     s->snapshot.flags |= DFM_PTE_INVALIDATED;
@@ -510,66 +462,6 @@ out:
     return handled;
 }
 
-static int pte_brk_handler(struct pt_regs *regs, unsigned long esr)
-{
-    struct user_fpsimd_state fp = {0};
-    struct pte_session *s;
-    struct pt_regs before;
-    int srcu_index;
-    unsigned long flags;
-    unsigned long pc;
-    unsigned int i, page_index;
-    u32 original_insn;
-    int handled = 0;
-
-    if (!regs || !user_mode(regs) || compat_user_mode(regs) ||
-        ESR_ELx_EC(esr) != ESR_ELx_EC_BRK64 ||
-        esr_brk_comment(esr) != DFM_PTE_BRK_IMM)
-        return DBG_HOOK_ERROR;
-
-    pc = untagged_addr(regs->pc);
-    before = *regs;
-    srcu_index = srcu_read_lock(&brk_srcu);
-    spin_lock_irqsave(&state_lock, flags);
-    s = session;
-    if (!s || !s->active || !s->brk_shadow || s->mm != current->mm)
-        goto out_unlock;
-    for (i = 0; i < s->snapshot.point_count; ++i)
-        if (s->snapshot.addresses[i] == pc)
-            break;
-    if (i == s->snapshot.point_count)
-        goto out_unlock;
-    for (page_index = 0; page_index < s->pages; ++page_index)
-        if (s->page[page_index].valid && s->page[page_index].brk_shadow &&
-            s->page[page_index].address == (pc & PAGE_MASK))
-            break;
-    if (page_index == s->pages)
-        goto out_unlock;
-
-    original_insn = READ_ONCE(*(u32 *)((char *)page_address(s->page[page_index].page) +
-                                      offset_in_page(pc)));
-    if (dfm_pte_brk_emulate(original_insn, regs->regs, &regs->sp,
-                            &regs->pstate)) {
-        spin_unlock_irqrestore(&state_lock, flags);
-        srcu_read_unlock(&brk_srcu, srcu_index);
-        return DBG_HOOK_ERROR;
-    }
-    regs->pc += sizeof(u32);
-    handled = 1;
-out_unlock:
-    if (handled)
-        record_hit(s, pc, &before, &fp, -EOPNOTSUPP, 0);
-    spin_unlock_irqrestore(&state_lock, flags);
-    srcu_read_unlock(&brk_srcu, srcu_index);
-    return handled ? DBG_HOOK_HANDLED : DBG_HOOK_ERROR;
-}
-
-static struct break_hook pte_brk_hook = {
-    .fn = pte_brk_handler,
-    .imm = DFM_PTE_BRK_IMM,
-    .mask = 0,
-};
-
 #define FAULT_WRAPPER(n) \
 static __nocfi int fault_##n(unsigned long far, pte_fault_esr_t esr, \
                              struct pt_regs *regs) \
@@ -628,16 +520,7 @@ static void task_fork(void *unused, struct task_struct *parent,
     /* Before wake_up_new_task: copied mms must not inherit unmanaged UXN. */
     spin_lock_irqsave(&state_lock, flags);
     s = session;
-    if (s && s->brk_shadow && parent->mm == s->mm && child->mm && child->mm != s->mm) {
-        for (i = 0; i < s->pages; ++i) {
-            struct pte_page copy = s->page[i];
-            if (!copy.valid || !copy.brk_shadow || !copy.armed)
-                continue;
-            if (set_brk_mapping(child->mm, &copy, false))
-                pr_err_ratelimited("dfm: failed to restore inherited BRK shadow at %lx\\n",
-                                   copy.address);
-        }
-    } else if (s && parent->mm == s->mm && child->mm && child->mm != s->mm) {
+    if (s && parent->mm == s->mm && child->mm && child->mm != s->mm) {
         for (i = 0; i < s->pages; ++i) {
             struct pte_page copy = s->page[i];
             if (!copy.valid || !copy.armed) continue;
@@ -718,7 +601,6 @@ static void stop_session(void)
         if (s->page[i].valid) disarm_page(s, i, 0);
     spin_unlock_irqrestore(&state_lock, flags);
     synchronize_srcu(&patch_srcu);
-    synchronize_srcu(&brk_srcu);
     if (s->registered) mmu_notifier_unregister(&s->notifier, s->mm);
     for (;;) {
         int rc;
@@ -741,12 +623,8 @@ static void stop_session(void)
         struct task_struct *task = s->steps[i].task;
         put_task_struct(task);
     }
-    for (i = 0; i < s->pages; ++i) {
-        if (s->page[i].exec_page)
-            __free_page(s->page[i].exec_page);
-        if (s->page[i].page)
-            put_page(s->page[i].page);
-    }
+    for (i = 0; i < s->pages; ++i)
+        if (s->page[i].page) put_page(s->page[i].page);
     mmdrop(s->mm);
     kvfree(s);
 }
@@ -828,48 +706,6 @@ static int resolve_backend(void)
     return 0;
 }
 
-static int resolve_brk_symbols(void)
-{
-    if (!register_brk_hook_fn)
-        register_brk_hook_fn = (void *)symbol("register_user_break_hook");
-    if (!unregister_brk_hook_fn)
-        unregister_brk_hook_fn = (void *)symbol("unregister_user_break_hook");
-    if (!target_access)
-        target_access = (void *)symbol("ptrace_may_access");
-    if (!fork_trace)
-        fork_trace = (void *)symbol("__tracepoint_sched_process_fork");
-    return register_brk_hook_fn && unregister_brk_hook_fn && target_access &&
-           fork_trace ? 0 : -EOPNOTSUPP;
-}
-
-static int ensure_brk_hook(void)
-{
-    bool added_brk = false;
-    int rc;
-
-    rc = resolve_brk_symbols();
-    if (rc)
-        return rc;
-    if (!brk_hook_registered) {
-        register_brk_hook_fn(&pte_brk_hook);
-        brk_hook_registered = true;
-        added_brk = true;
-    }
-    if (!fork_registered) {
-        check_trace_callback_type_sched_process_fork(task_fork);
-        rc = tracepoint_probe_register(fork_trace, task_fork, NULL);
-        if (rc) {
-            if (added_brk) {
-                unregister_brk_hook_fn(&pte_brk_hook);
-                brk_hook_registered = false;
-            }
-            return rc;
-        }
-        fork_registered = true;
-    }
-    return 0;
-}
-
 static int ensure_hooks(void)
 {
     unsigned int i;
@@ -880,11 +716,9 @@ static int ensure_hooks(void)
     rc = step_register_call(true);
     if (rc) return rc;
     step_registered = true;
-    if (!fork_registered) {
-        rc = tracepoint_probe_register(fork_trace, task_fork, NULL);
-        if (rc) return rc;
-        fork_registered = true;
-    }
+    rc = tracepoint_probe_register(fork_trace, task_fork, NULL);
+    if (rc) return rc;
+    fork_registered = true;
     /* Keep runtime-resolved tracepoints, while having the kernel headers
      * reject a CFI-incompatible callback on any supported/backported ABI. */
     check_trace_callback_type_sched_process_exit(task_exit);
@@ -939,7 +773,6 @@ static void remove_hooks(void)
 long dfm_pte_info(void __user *arg)
 {
     struct dfm_pte_info_req req;
-    int ux_error, brk_error;
     if (copy_from_user(&req, arg, sizeof(req))) return -EFAULT;
     if (req.abi_version != DFM_PTE_ABI_VERSION || req.reserved) return -EINVAL;
     memset(&req, 0, sizeof(req));
@@ -947,15 +780,12 @@ long dfm_pte_info(void __user *arg)
     req.page_size = PAGE_SIZE; req.max_points = DFM_PTE_MAX_POINTS;
     req.max_records = DFM_PTE_MAX_RECORDS; req.max_steppers = DFM_PTE_MAX_STEPPERS;
     mutex_lock(&control_lock);
-    ux_error = resolve_backend();
-    brk_error = resolve_brk_symbols();
-    req.flags = ((!ux_error || !brk_error) ? DFM_PTE_INFO_AVAILABLE : 0) |
-                (!ux_error ? DFM_PTE_INFO_STEP_WINDOW : 0) |
-                (!brk_error ? DFM_PTE_INFO_BRK_SHADOW : 0);
-    if (!ux_error && preserve_user_fpsimd && system_supports_fpsimd()) req.flags |= DFM_PTE_INFO_FPSIMD;
-    if (!ux_error) req.flags |= DFM_PTE_INFO_WRITE_GPR | DFM_PTE_INFO_MATCH_X0 | DFM_PTE_INFO_PROBABILITY;
-    if (!ux_error && fpsimd_write_ready()) req.flags |= DFM_PTE_INFO_WRITE_FPSIMD;
-    req.backend_errno = !ux_error ? 0 : brk_error;
+    backend_error = resolve_backend();
+    req.flags = DFM_PTE_INFO_STEP_WINDOW | (!backend_error ? DFM_PTE_INFO_AVAILABLE : 0);
+    if (preserve_user_fpsimd && system_supports_fpsimd()) req.flags |= DFM_PTE_INFO_FPSIMD;
+    if (!backend_error) req.flags |= DFM_PTE_INFO_WRITE_GPR | DFM_PTE_INFO_MATCH_X0 | DFM_PTE_INFO_PROBABILITY;
+    if (fpsimd_write_ready()) req.flags |= DFM_PTE_INFO_WRITE_FPSIMD;
+    req.backend_errno = backend_error;
     mutex_unlock(&control_lock);
     return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
 }
@@ -975,12 +805,9 @@ long dfm_pte_set(struct file *owner, void __user *arg)
     if (!ns_capable(&init_user_ns, CAP_SYS_PTRACE)) return -EPERM;
     mutex_lock(&control_lock);
     if (session) { rc = session->owner == owner ? -EALREADY : -EBUSY; goto unlock; }
-    if (req.flags & DFM_PTE_SET_BRK_SHADOW)
-        rc = ensure_brk_hook();
-    else
-        rc = ensure_hooks();
+    rc = ensure_hooks();
     backend_error = rc;
-    if (rc) { if (!(req.flags & DFM_PTE_SET_BRK_SHADOW)) remove_hooks(); goto unlock; }
+    if (rc) { remove_hooks(); goto unlock; }
     rcu_read_lock();
     task = pid_task(find_vpid(req.pid), PIDTYPE_PID);
     if (task) get_task_struct(task);
@@ -1000,7 +827,6 @@ long dfm_pte_set(struct file *owner, void __user *arg)
     s = kvzalloc(sizeof(*s), GFP_KERNEL);
     if (!s) { rc = -ENOMEM; goto put_mm; }
     s->owner = owner; s->mm = mm; mmgrab(mm);
-    s->brk_shadow = !!(req.flags & DFM_PTE_SET_BRK_SHADOW);
     s->notifier.ops = &notifier_ops;
     rc = mmu_notifier_register(&s->notifier, mm);
     if (rc) { mmdrop(mm); kvfree(s); goto put_mm; }
@@ -1041,44 +867,7 @@ long dfm_pte_set(struct file *owner, void __user *arg)
         get_page(p->page);
         p->valid = true;
         unlock_pte(ptl);
-        if (s->brk_shadow) {
-            void *clean, *exec;
-            for (j = 0; j < req.point_count; ++j) {
-                u32 original_insn;
-                if ((req.addresses[j] & PAGE_MASK) != address)
-                    continue;
-                original_insn = READ_ONCE(*(u32 *)((char *)page_address(p->page) +
-                                               offset_in_page(req.addresses[j])));
-                if (!dfm_pte_brk_instruction_supported(original_insn)) {
-                    rc = -EOPNOTSUPP;
-                    break;
-                }
-            }
-            if (rc)
-                break;
-            p->exec_page = alloc_page(GFP_ATOMIC | __GFP_ZERO);
-            if (!p->exec_page) { rc = -ENOMEM; break; }
-            clean = kmap_local_page(p->page);
-            exec = kmap_local_page(p->exec_page);
-            memcpy(exec, clean, PAGE_SIZE);
-            for (j = 0; j < req.point_count; ++j) {
-                u32 brk_insn;
-                unsigned long off;
-                if ((req.addresses[j] & PAGE_MASK) != address)
-                    continue;
-                off = offset_in_page(req.addresses[j]);
-                brk_insn = 0xd4200000U | (DFM_PTE_BRK_IMM << 5);
-                memcpy((char *)exec + off, &brk_insn, sizeof(brk_insn));
-            }
-            kunmap_local(exec);
-            kunmap_local(clean);
-            flush_icache_range((unsigned long)page_address(p->exec_page),
-                               (unsigned long)page_address(p->exec_page) + PAGE_SIZE);
-            p->brk_shadow = true;
-            rc = set_brk_mapping(mm, p, true);
-        } else {
-            rc = set_armed(mm, p, true);
-        }
+        rc = set_armed(mm, p, true);
         if (rc) break;
     }
     if (!rc) s->active = true;
@@ -1161,7 +950,6 @@ long dfm_pte_rules(struct file *owner, void __user *arg)
     else if (session->owner != owner) rc = -EACCES;
     else if (session->snapshot.generation != req.generation) rc = -ESTALE;
     else if (!session->active) rc = -ESRCH;
-    else if (session->brk_shadow) rc = -EOPNOTSUPP;
     else rc = dfm_pte_validate_rules(&req, rules, session->snapshot.addresses,
                                     session->snapshot.point_count, TASK_SIZE, fpsimd_write_ready());
     if (!rc) {
@@ -1187,31 +975,6 @@ long dfm_pte_rules(struct file *owner, void __user *arg)
     return rc;
 }
 
-int dfm_pte_copy_original_page(struct mm_struct *mm, unsigned long address,
-                               void *buffer, size_t length)
-{
-    unsigned long flags;
-    unsigned int i;
-    int rc = -ENOENT;
-
-    if (!mm || !buffer || !length || length > PAGE_SIZE - offset_in_page(address))
-        return -EINVAL;
-    spin_lock_irqsave(&state_lock, flags);
-    if (session && session->active && session->brk_shadow && session->mm == mm) {
-        for (i = 0; i < session->pages; ++i) {
-            struct pte_page *p = &session->page[i];
-            if (!p->valid || !p->brk_shadow || p->address != (address & PAGE_MASK))
-                continue;
-            memcpy(buffer, (char *)page_address(p->page) + offset_in_page(address),
-                   length);
-            rc = 0;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&state_lock, flags);
-    return rc;
-}
-
 long dfm_pte_clear(struct file *owner)
 {
     int rc = 0;
@@ -1226,11 +989,6 @@ void dfm_pte_exit(void)
 {
     mutex_lock(&control_lock);
     stop_session();
-    if (brk_hook_registered) {
-        unregister_brk_hook_fn(&pte_brk_hook);
-        brk_hook_registered = false;
-        synchronize_rcu();
-    }
     remove_hooks();
     mutex_unlock(&control_lock);
 }
@@ -1248,9 +1006,6 @@ long dfm_pte_info(void __user *arg)
 long dfm_pte_set(struct file *owner, void __user *arg) { return -EOPNOTSUPP; }
 long dfm_pte_read(struct file *owner, void __user *arg) { return -EOPNOTSUPP; }
 long dfm_pte_rules(struct file *owner, void __user *arg) { return -EOPNOTSUPP; }
-int dfm_pte_copy_original_page(struct mm_struct *mm, unsigned long address,
-                               void *buffer, size_t length)
-{ (void)mm; (void)address; (void)buffer; (void)length; return -ENOENT; }
 long dfm_pte_clear(struct file *owner) { return -EOPNOTSUPP; }
 void dfm_pte_release(struct file *owner) {}
 void dfm_pte_exit(void) {}
