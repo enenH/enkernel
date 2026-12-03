@@ -405,7 +405,7 @@ static void prepare_unload_workfn(struct work_struct *work)
         synchronize_rcu_tasks();
     }
     if (!ret)
-        ret = dfm_sf_avc_exit();
+        dfm_sf_avc_exit();
 done:
     if (ret)
         pr_warn("unload preparation failed: %d\n", ret);
@@ -547,6 +547,12 @@ static int __init mod_init(void)
         return ret;
     }
 
+    ret = dfm_sf_avc_init();
+    if (ret < 0)
+        /* Core clients remain usable; SF startup requires the active-probe
+         * capability and reports the normal reboot-required message. */
+        pr_warn("SurfaceFlinger AVC capability unavailable: %d\n", ret);
+
     syscall_ret = syscall_hook_init();
     if (syscall_ret < 0)
         pr_warn("syscall install hook unavailable: %d\n", syscall_ret);
@@ -564,6 +570,7 @@ static int __init mod_init(void)
 
     if (syscall_ret < 0 && reboot_ret < 0) {
         pr_err("no fd install entry registered\n");
+        dfm_sf_avc_exit();
         dfm_file_io_exit();
         mem_core_exit();
         return reboot_ret;
@@ -572,13 +579,6 @@ static int __init mod_init(void)
     ret = syscall_cpu_clock_init();
     if (ret < 0)
         pr_warn("CPU-clock mitigation unavailable: %d\n", ret);
-
-    /* Publish userspace access decisions only after all fatal init checks.
-     * Revoking a cached grant can allocate and must be retryable through the
-     * normal unload preparation, never through an aborting module init. */
-    ret = dfm_sf_avc_init();
-    if (ret < 0)
-        pr_warn("SurfaceFlinger AVC capability unavailable: %d\n", ret);
 
     (void)kgsl_hide_init();
 
@@ -601,7 +601,7 @@ static void __exit mod_exit(void)
 {
     /* The preparation pin permits entry only after all detachable hooks
      * that can fail to restore have been drained. */
-    WARN_ON_ONCE(dfm_sf_avc_exit());
+    dfm_sf_avc_exit();
     kgsl_hide_exit();
     udp_capture_exit();
     dfm_hwb_exit();
