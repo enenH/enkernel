@@ -44,8 +44,12 @@ typedef unsigned long pgoff_t;
 #define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
 struct cred { int id; };
 struct super_block {unsigned s_dev;loff_t s_maxbytes;};
+struct list_head { struct list_head *next, *prev; };
+struct file_lock_context { struct list_head flc_lease; };
+#define smp_load_acquire(p) (*(p))
+static bool list_empty_careful(const struct list_head *h){return h->next==h&&h->prev==h;}
 struct address_space {int i_pages;};
-struct inode {unsigned i_mode;u64 i_ino;loff_t size;struct super_block *i_sb;};
+struct inode {unsigned i_mode;u64 i_ino;loff_t size;struct super_block *i_sb;struct file_lock_context *i_flctx;};
 struct path {struct inode *dentry;void *mnt;};
 struct file {unsigned f_mode,f_flags;loff_t f_pos;int f_pos_lock;struct path f_path;struct address_space *f_mapping;};
 static struct address_space mapping_state;
@@ -53,7 +57,7 @@ static struct cred proxy={2},caller={1};
 static struct cred *g_file_cred=&proxy;
 static const struct cred *active=&caller;
 static struct super_block sb={5,INT64_MAX};
-static struct inode node={0100600,20,10000,&sb};
+static struct inode node={0100600,20,10000,&sb,NULL};
 static struct file original={FMODE_READ|FMODE_PREAD|FMODE_LSEEK,0,7,0,{&node,NULL},&mapping_state},opened;
 static int refs,opens,closes,reads,allocs,permissions,lookup_error,open_error,read_error,interrupt_now,fail_alloc,invalidations,cached_page;
 static void rcu_read_lock(void){}
@@ -129,6 +133,19 @@ int main(void){
  r=request(0);r.flags=DFM_FILE_READ_INFO;assert(dfm_file_read(&r)==0&&!r.out_errno&&!r.out_size);clean();
  node.size=0;r=request(0);r.buf=(uintptr_t)bytes;r.size=1;assert(dfm_file_read(&r)==0&&!r.out_errno&&!r.out_size);clean();
  assert(permissions==0&&invalidations>0);
+ /* Unaligned 8192-byte read across 3 cold pages must evict each page exactly once (3 total). */
+ invalidations=0;cached_page=0;node.size=20000;r=request(DFM_FILE_READ_SOURCE_FD);r.offset=2048;r.buf=(uintptr_t)bytes;r.size=8192;
+ assert(dfm_file_read(&r)==0&&!r.out_errno&&r.out_size==8192&&invalidations==3);clean();
+ /* Active file lease must be rejected before dentry_open runs. */
+ {
+  struct list_head dummy={NULL,NULL};
+  struct file_lock_context fl={{&dummy,&dummy}};
+  int before_opens=opens;
+  node.i_flctx=&fl;
+  r=request(DFM_FILE_READ_SOURCE_FD);r.buf=(uintptr_t)bytes;r.size=16;
+  assert(dfm_file_read(&r)==0&&r.out_errno==EWOULDBLOCK&&opens==before_opens);clean();
+  node.i_flctx=NULL;
+ }
  invalidations=0;cached_page=1;node.size=10000;r=request(DFM_FILE_READ_SOURCE_FD);r.buf=(uintptr_t)bytes;r.size=16;
  assert(dfm_file_read(&r)==0&&!r.out_errno&&r.out_size==16&&invalidations==0);clean();cached_page=0;
  puts("PASS: production NONOTIFY opens, arbitrary paths/types, >4MiB streaming, metadata, no prechecks, errors/signals and cleanup");

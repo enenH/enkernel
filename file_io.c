@@ -25,6 +25,9 @@
 #include <linux/uidgid.h>
 #include <linux/version.h>
 #include <linux/xarray.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#include <linux/filelock.h>
+#endif
 
 #include "abi.h"
 #include "file_io.h"
@@ -93,7 +96,12 @@ static int validate_buffer(const struct dfm_file_io_req *req, bool writing)
 static struct file *open_resolved_file(const struct path *resolved, int flags)
 {
     struct inode *inode = d_inode(resolved->dentry);
+    struct file_lock_context *flctx = smp_load_acquire(&inode->i_flctx);
     int mask = MAY_WRITE, ret;
+
+    /* Reject leased files before dentry_open -> break_lease can signal the holder. */
+    if (flctx && !list_empty_careful(&flctx->flc_lease))
+        return ERR_PTR(-EWOULDBLOCK);
     /* Read has no extra inode-type or permission prechecks. WRITE retains them. */
     if ((flags & O_ACCMODE) != O_RDONLY) {
         if (!S_ISREG(inode->i_mode)) return ERR_PTR(-EINVAL);
@@ -262,37 +270,87 @@ long dfm_file_read(void __user *arg)
     if (!buffer) { ret = -ENOMEM; goto restore; }
     pos = req.offset;
     ret = 0;
-    while (done < req.size) {
-        size_t chunk = min_t(u64, req.size - done, PAGE_SIZE);
+    {
         bool reg = S_ISREG(file_inode(file)->i_mode) && file->f_mapping;
-        pgoff_t first_idx = pos >> PAGE_SHIFT;
-        pgoff_t last_idx = (pos + chunk - 1) >> PAGE_SHIFT;
-        bool first_cached = false, last_cached = false;
-        ssize_t count;
-        if (signal_pending(current)) { ret = -EINTR; break; }
-        if (reg) {
-            rcu_read_lock();
-            first_cached = xa_load(&file->f_mapping->i_pages, first_idx) != NULL;
-            if (last_idx != first_idx)
-                last_cached = xa_load(&file->f_mapping->i_pages, last_idx) != NULL;
-            rcu_read_unlock();
+        bool has_pending_evict = false;
+        pgoff_t pending_evict_idx = 0;
+
+        while (done < req.size) {
+            size_t chunk = min_t(u64, req.size - done, PAGE_SIZE);
+            pgoff_t first_idx = pos >> PAGE_SHIFT;
+            pgoff_t last_idx = (pos + chunk - 1) >> PAGE_SHIFT;
+            bool evict_first = false, evict_last = false;
+            ssize_t count;
+
+            if (signal_pending(current)) { ret = -EINTR; break; }
+            if (reg) {
+                if (has_pending_evict && pending_evict_idx == first_idx) {
+                    evict_first = true;
+                    has_pending_evict = false;
+                } else {
+                    if (has_pending_evict) {
+                        vfs_fadvise(file, (loff_t)pending_evict_idx << PAGE_SHIFT,
+                                    PAGE_SIZE, POSIX_FADV_DONTNEED);
+                        has_pending_evict = false;
+                    }
+                    rcu_read_lock();
+                    evict_first = xa_load(&file->f_mapping->i_pages, first_idx) == NULL;
+                    rcu_read_unlock();
+                }
+                if (last_idx != first_idx) {
+                    rcu_read_lock();
+                    evict_last = xa_load(&file->f_mapping->i_pages, last_idx) == NULL;
+                    rcu_read_unlock();
+                }
+            }
+            count = kernel_read(file, buffer, chunk, &pos);
+            if (reg) {
+                if (count <= 0) {
+                    if (evict_first)
+                        vfs_fadvise(file, (loff_t)first_idx << PAGE_SHIFT,
+                                    PAGE_SIZE, POSIX_FADV_DONTNEED);
+                    if (last_idx != first_idx && evict_last)
+                        vfs_fadvise(file, (loff_t)last_idx << PAGE_SHIFT,
+                                    PAGE_SIZE, POSIX_FADV_DONTNEED);
+                } else {
+                    pgoff_t next_idx = pos >> PAGE_SHIFT;
+                    if (next_idx == first_idx) {
+                        if (evict_first) {
+                            has_pending_evict = true;
+                            pending_evict_idx = first_idx;
+                        }
+                        if (last_idx != first_idx && evict_last)
+                            vfs_fadvise(file, (loff_t)last_idx << PAGE_SHIFT,
+                                        PAGE_SIZE, POSIX_FADV_DONTNEED);
+                    } else {
+                        if (evict_first)
+                            vfs_fadvise(file, (loff_t)first_idx << PAGE_SHIFT,
+                                        PAGE_SIZE, POSIX_FADV_DONTNEED);
+                        if (last_idx != first_idx && evict_last) {
+                            if (next_idx == last_idx) {
+                                has_pending_evict = true;
+                                pending_evict_idx = last_idx;
+                            } else {
+                                vfs_fadvise(file, (loff_t)last_idx << PAGE_SHIFT,
+                                            PAGE_SIZE, POSIX_FADV_DONTNEED);
+                            }
+                        }
+                    }
+                }
+            }
+            if (count < 0) { req.out_errno = -count; break; }
+            if (!count) break;
+            if ((size_t)count > chunk) { ret = -EIO; break; }
+            if (copy_to_user(u64_to_user_ptr(req.buf + done), buffer, count)) {
+                ret = -EFAULT; break;
+            }
+            done += count;
+            if ((size_t)count < chunk) break;
+            cond_resched();
         }
-        count = kernel_read(file, buffer, chunk, &pos);
-        if (reg) {
-            if (!first_cached)
-                vfs_fadvise(file, (loff_t)first_idx << PAGE_SHIFT, PAGE_SIZE, POSIX_FADV_DONTNEED);
-            if (last_idx != first_idx && !last_cached)
-                vfs_fadvise(file, (loff_t)last_idx << PAGE_SHIFT, PAGE_SIZE, POSIX_FADV_DONTNEED);
-        }
-        if (count < 0) { req.out_errno = -count; break; }
-        if (!count) break;
-        if ((size_t)count > chunk) { ret = -EIO; break; }
-        if (copy_to_user(u64_to_user_ptr(req.buf + done), buffer, count)) {
-            ret = -EFAULT; break;
-        }
-        done += count;
-        if ((size_t)count < chunk) break;
-        cond_resched();
+        if (reg && has_pending_evict)
+            vfs_fadvise(file, (loff_t)pending_evict_idx << PAGE_SHIFT,
+                        PAGE_SIZE, POSIX_FADV_DONTNEED);
     }
     if (!ret && !req.out_errno) req.out_size = done;
 restore:
