@@ -1,4 +1,4 @@
-﻿/* The functions under test are extracted from production file_io.c. */
+/* The functions under test are extracted from production file_io.c. */
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
@@ -14,16 +14,21 @@ typedef uint64_t u64;
 #define __user
 #define GFP_KERNEL 0
 #define PAGE_SIZE 4096
+#define PAGE_SHIFT 12
+typedef unsigned long pgoff_t;
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_ACCMODE 3
 #define O_NOFOLLOW 0x20000
+#define O_NOATIME 0x40000
 #define O_NONBLOCK 0x800
 #define O_CLOEXEC 0x80000
 #define __FMODE_NONOTIFY 0x4000000
 #define FMODE_READ 1
 #define FMODE_PREAD 2
 #define FMODE_LSEEK 4
+#define FMODE_RANDOM 0x1000
+#define POSIX_FADV_DONTNEED 4
 #define MAY_WRITE 2
 #define LOOKUP_FOLLOW 1
 #define DFM_FILE_PREFIX "/data/adb/"
@@ -39,16 +44,22 @@ typedef uint64_t u64;
 #define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
 struct cred { int id; };
 struct super_block {unsigned s_dev;loff_t s_maxbytes;};
+struct address_space {int i_pages;};
 struct inode {unsigned i_mode;u64 i_ino;loff_t size;struct super_block *i_sb;};
 struct path {struct inode *dentry;void *mnt;};
-struct file {unsigned f_mode,f_flags;loff_t f_pos;int f_pos_lock;struct path f_path;};
+struct file {unsigned f_mode,f_flags;loff_t f_pos;int f_pos_lock;struct path f_path;struct address_space *f_mapping;};
+static struct address_space mapping_state;
 static struct cred proxy={2},caller={1};
 static struct cred *g_file_cred=&proxy;
 static const struct cred *active=&caller;
 static struct super_block sb={5,INT64_MAX};
 static struct inode node={0100600,20,10000,&sb};
-static struct file original={FMODE_READ|FMODE_PREAD|FMODE_LSEEK,0,7,0,{&node,NULL}},opened;
-static int refs,opens,closes,reads,allocs,permissions,lookup_error,open_error,read_error,interrupt_now,fail_alloc;
+static struct file original={FMODE_READ|FMODE_PREAD|FMODE_LSEEK,0,7,0,{&node,NULL},&mapping_state},opened;
+static int refs,opens,closes,reads,allocs,permissions,lookup_error,open_error,read_error,interrupt_now,fail_alloc,invalidations,cached_page;
+static void rcu_read_lock(void){}
+static void rcu_read_unlock(void){}
+static void *xa_load(int *xa, pgoff_t index){(void)xa;(void)index;return cached_page?(void*)1:NULL;}
+static int vfs_fadvise(struct file *f,loff_t offset,loff_t len,int advice){assert(f==&opened&&offset>=0&&len==PAGE_SIZE&&advice==POSIX_FADV_DONTNEED);++invalidations;return 0;}
 static size_t alloc_size;
 static void *fail_output;
 static struct inode *file_inode(struct file *f){return f->f_path.dentry;}
@@ -73,7 +84,7 @@ static void path_put(struct path *p){(void)p;}
 static struct file *dentry_open(const struct path *p,int flags,const struct cred *c){
  assert(active==&proxy&&c==&proxy&&(flags&__FMODE_NONOTIFY));++opens;
  if(open_error)return ERR_PTR(-open_error);
- opened=(struct file){FMODE_READ|FMODE_PREAD|FMODE_LSEEK,(unsigned)flags,0,0,*p};return &opened;
+ opened=(struct file){FMODE_READ|FMODE_PREAD|FMODE_LSEEK,(unsigned)flags,0,0,*p,&mapping_state};return &opened;
 }
 static int filp_close(struct file *f,void *unused){assert(f==&opened);(void)unused;++closes;return 0;}
 static struct file *target_file(int pid,unsigned fd){assert(pid==123);if(lookup_error)return ERR_PTR(-lookup_error);if(fd!=7)return ERR_PTR(-EBADF);++refs;return &original;}
@@ -82,7 +93,7 @@ static void fput(struct file *f){assert(f==&original&&refs==1);--refs;}
 static int signal_pending(void *p){(void)p;return interrupt_now;}
 static void cond_resched(void){}
 static ssize_t kernel_read(struct file *f,void *buf,size_t n,loff_t *pos){
- assert(f==&opened&&(f->f_flags&__FMODE_NONOTIFY)&&active==&proxy&&n<=PAGE_SIZE&&original.f_pos==7);++reads;
+ assert(f==&opened&&(f->f_flags&__FMODE_NONOTIFY)&&(f->f_flags&O_NOATIME)&&(f->f_mode&FMODE_RANDOM)&&active==&proxy&&n<=PAGE_SIZE&&original.f_pos==7);++reads;
  if(read_error)return -read_error;
  if(*pos>=node.size)return 0;
  if(n>(size_t)(node.size-*pos))n=(size_t)(node.size-*pos);
@@ -117,7 +128,9 @@ int main(void){
  r=request(0);strcpy(r.path,"relative");assert(dfm_file_read(&r)==-EINVAL);
  r=request(0);r.flags=DFM_FILE_READ_INFO;assert(dfm_file_read(&r)==0&&!r.out_errno&&!r.out_size);clean();
  node.size=0;r=request(0);r.buf=(uintptr_t)bytes;r.size=1;assert(dfm_file_read(&r)==0&&!r.out_errno&&!r.out_size);clean();
- assert(permissions==0);
+ assert(permissions==0&&invalidations>0);
+ invalidations=0;cached_page=1;node.size=10000;r=request(DFM_FILE_READ_SOURCE_FD);r.buf=(uintptr_t)bytes;r.size=16;
+ assert(dfm_file_read(&r)==0&&!r.out_errno&&r.out_size==16&&invalidations==0);clean();cached_page=0;
  puts("PASS: production NONOTIFY opens, arbitrary paths/types, >4MiB streaming, metadata, no prechecks, errors/signals and cleanup");
  return 0;
 }

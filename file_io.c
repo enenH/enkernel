@@ -2,6 +2,7 @@
 
 #include <linux/cred.h>
 #include <linux/err.h>
+#include <linux/fadvise.h>
 #include <linux/fdtable.h>
 #include <linux/kdev_t.h>
 #include <linux/pid.h>
@@ -17,11 +18,13 @@
 #include <linux/mount.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
+#include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
 #include <linux/version.h>
+#include <linux/xarray.h>
 
 #include "abi.h"
 #include "file_io.h"
@@ -241,8 +244,12 @@ long dfm_file_read(void __user *arg)
         if (req.flags & DFM_FILE_READ_INFO) { ret = 0; goto cleanup; }
     }
     saved = override_creds(g_file_cred);
-    file = target ? open_resolved_file(&target->f_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) :
-        open_config_file(req.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    file = target ? open_resolved_file(&target->f_path, O_RDONLY | O_NOATIME | O_NONBLOCK | O_CLOEXEC) :
+        open_config_file(req.path, O_RDONLY | O_NOATIME | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (IS_ERR(file) && PTR_ERR(file) == -EPERM) {
+        file = target ? open_resolved_file(&target->f_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) :
+            open_config_file(req.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    }
     if (IS_ERR(file)) {
         req.out_errno = -PTR_ERR(file); file = NULL; ret = 0; goto restore;
     }
@@ -250,15 +257,33 @@ long dfm_file_read(void __user *arg)
     /* Opening may run filesystem callbacks, but no target flags/private state
      * or f_pos are ever mutated; the separate file already has NONOTIFY. */
     if ((req.flags & DFM_FILE_READ_INFO) || !req.size) { ret = 0; goto restore; }
+    file->f_mode |= FMODE_RANDOM;
     buffer = kmalloc(PAGE_SIZE, GFP_KERNEL);
     if (!buffer) { ret = -ENOMEM; goto restore; }
     pos = req.offset;
     ret = 0;
     while (done < req.size) {
         size_t chunk = min_t(u64, req.size - done, PAGE_SIZE);
+        bool reg = S_ISREG(file_inode(file)->i_mode) && file->f_mapping;
+        pgoff_t first_idx = pos >> PAGE_SHIFT;
+        pgoff_t last_idx = (pos + chunk - 1) >> PAGE_SHIFT;
+        bool first_cached = false, last_cached = false;
         ssize_t count;
         if (signal_pending(current)) { ret = -EINTR; break; }
+        if (reg) {
+            rcu_read_lock();
+            first_cached = xa_load(&file->f_mapping->i_pages, first_idx) != NULL;
+            if (last_idx != first_idx)
+                last_cached = xa_load(&file->f_mapping->i_pages, last_idx) != NULL;
+            rcu_read_unlock();
+        }
         count = kernel_read(file, buffer, chunk, &pos);
+        if (reg) {
+            if (!first_cached)
+                vfs_fadvise(file, (loff_t)first_idx << PAGE_SHIFT, PAGE_SIZE, POSIX_FADV_DONTNEED);
+            if (last_idx != first_idx && !last_cached)
+                vfs_fadvise(file, (loff_t)last_idx << PAGE_SHIFT, PAGE_SIZE, POSIX_FADV_DONTNEED);
+        }
         if (count < 0) { req.out_errno = -count; break; }
         if (!count) break;
         if ((size_t)count > chunk) { ret = -EIO; break; }
