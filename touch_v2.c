@@ -32,8 +32,13 @@ struct touch_v2_cached_event {
 static DEFINE_SPINLOCK(g_touch_v2_pool_lock);
 static struct touch_v2_cached_event
     g_touch_v2_events[TOUCH_V2_MAX_EVENTS];
+static struct touch_v2_cached_event
+    g_touch_v2_drain_events[TOUCH_V2_MAX_EVENTS];
 static unsigned int g_touch_v2_event_count;
 static bool g_touch_v2_slot_active[TOUCH_V2_MAX_SLOTS];
+static int g_touch_v2_hw_slot[TOUCH_V2_MAX_SLOTS] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+};
 
 static DEFINE_MUTEX(g_touch_v2_init_lock);
 static atomic_t g_touch_v2_draining = ATOMIC_INIT(0);
@@ -146,53 +151,144 @@ static int touch_v2_clamp_axis(struct input_dev *dev, unsigned int code, int fal
     return fallback;
 }
 
+static bool touch_v2_hw_slot_claimed(int hw_slot, int ignore_logical)
+{
+    int i;
+
+    for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i) {
+        if (i != ignore_logical && g_touch_v2_hw_slot[i] == hw_slot)
+            return true;
+    }
+    return false;
+}
+
+static int touch_v2_resolve_hw_slot(struct input_dev *dev,
+                                    int logical_slot, int max_slots)
+{
+    int mapped;
+    int s;
+
+    if (logical_slot < 0 || logical_slot >= TOUCH_V2_MAX_SLOTS)
+        return -1;
+    if (max_slots <= 0)
+        return logical_slot;
+
+    mapped = g_touch_v2_hw_slot[logical_slot];
+    if (mapped >= 0 && mapped < max_slots)
+        return mapped;
+
+    if (logical_slot < max_slots &&
+        !touch_v2_hw_slot_claimed(logical_slot, logical_slot) &&
+        (!dev->mt ||
+         input_mt_get_value(&dev->mt->slots[logical_slot],
+                            ABS_MT_TRACKING_ID) < 0)) {
+        g_touch_v2_hw_slot[logical_slot] = logical_slot;
+        return logical_slot;
+    }
+
+    if (dev->mt) {
+        for (s = max_slots - 1; s >= 0; --s) {
+            if (touch_v2_hw_slot_claimed(s, logical_slot))
+                continue;
+            if (input_mt_get_value(&dev->mt->slots[s],
+                                   ABS_MT_TRACKING_ID) < 0) {
+                g_touch_v2_hw_slot[logical_slot] = s;
+                return s;
+            }
+        }
+        return -1;
+    }
+
+    s = logical_slot < max_slots ? logical_slot : (max_slots - 1);
+    g_touch_v2_hw_slot[logical_slot] = s;
+    return s;
+}
+
 static void touch_v2_flush_on_sync(struct input_dev *dev)
 {
     unsigned long flags;
+    unsigned int count;
     unsigned int i;
     int saved_slot = -1;
     int max_slots = TOUCH_V2_MAX_SLOTS;
+    int current_logical = -1;
+    bool skip_slot = false;
+    bool emitted = false;
 
-    if (!touch_v2_is_touchscreen(dev))
+    if (!touch_v2_is_touchscreen(dev) || !READ_ONCE(g_touch_v2_event_count))
         return;
 
-    if (atomic_cmpxchg(&g_touch_v2_draining, 0, 1) != 0)
+    if (atomic_cmpxchg_acquire(&g_touch_v2_draining, 0, 1) != 0)
         return;
+
+    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    count = g_touch_v2_event_count;
+    if (count > 0) {
+        memcpy(g_touch_v2_drain_events, g_touch_v2_events,
+               count * sizeof(g_touch_v2_events[0]));
+        g_touch_v2_event_count = 0;
+    }
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+
+    if (count == 0) {
+        atomic_set_release(&g_touch_v2_draining, 0);
+        return;
+    }
 
     if (dev->mt && dev->mt->num_slots > 0) {
         saved_slot = dev->mt->slot;
         max_slots = dev->mt->num_slots;
     }
 
-    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
-    for (i = 0; i < g_touch_v2_event_count; ++i) {
+    for (i = 0; i < count; ++i) {
         const struct touch_v2_cached_event *event =
-            &g_touch_v2_events[i];
+            &g_touch_v2_drain_events[i];
         int val = event->value;
 
         if (event->type == EV_ABS) {
-            if (event->code != ABS_MT_SLOT &&
-                event->code != ABS_MT_TRACKING_ID &&
-                !test_bit(event->code, dev->absbit))
-                continue;
-            if (event->code == ABS_MT_SLOT && max_slots > 0 && val >= max_slots)
-                val = max_slots - 1;
-            else if (event->code == ABS_MT_TRACKING_ID && val >= 0)
-                val = touch_v2_clamp_axis(dev, ABS_MT_TRACKING_ID, val);
-            else if (event->code == ABS_MT_PRESSURE ||
-                     event->code == ABS_MT_TOUCH_MAJOR ||
-                     event->code == ABS_MT_TOUCH_MINOR)
-                val = touch_v2_clamp_axis(dev, event->code, val);
+            if (event->code == ABS_MT_SLOT) {
+                current_logical = val;
+                val = touch_v2_resolve_hw_slot(dev, current_logical, max_slots);
+                skip_slot = (val < 0);
+                if (skip_slot)
+                    continue;
+            } else {
+                if (skip_slot) {
+                    if (event->code == ABS_MT_TRACKING_ID && val < 0 &&
+                        current_logical >= 0 &&
+                        current_logical < TOUCH_V2_MAX_SLOTS)
+                        g_touch_v2_hw_slot[current_logical] = -1;
+                    continue;
+                }
+                if (event->code != ABS_MT_TRACKING_ID &&
+                    !test_bit(event->code, dev->absbit))
+                    continue;
+                if (event->code == ABS_MT_TRACKING_ID) {
+                    if (val >= 0) {
+                        val = touch_v2_clamp_axis(dev, ABS_MT_TRACKING_ID, val);
+                    } else if (current_logical >= 0 &&
+                               current_logical < TOUCH_V2_MAX_SLOTS) {
+                        g_touch_v2_hw_slot[current_logical] = -1;
+                    }
+                } else if (event->code == ABS_MT_POSITION_X ||
+                           event->code == ABS_MT_POSITION_Y ||
+                           event->code == ABS_MT_PRESSURE ||
+                           event->code == ABS_MT_TOUCH_MAJOR ||
+                           event->code == ABS_MT_TOUCH_MINOR) {
+                    val = touch_v2_clamp_axis(dev, event->code, val);
+                }
+            }
+        } else if (skip_slot) {
+            continue;
         }
         input_event(dev, event->type, event->code, val);
+        emitted = true;
     }
-    g_touch_v2_event_count = 0;
-    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 
-    if (saved_slot >= 0 && saved_slot < max_slots)
+    if (emitted && saved_slot >= 0 && saved_slot < max_slots)
         input_event(dev, EV_ABS, ABS_MT_SLOT, saved_slot);
 
-    atomic_set(&g_touch_v2_draining, 0);
+    atomic_set_release(&g_touch_v2_draining, 0);
 }
 
 static int touch_v2_input_event_pre(struct kprobe *p, struct pt_regs *regs)
@@ -318,6 +414,7 @@ void touch_v2_release_all(void)
 void touch_v2_exit(void)
 {
     unsigned long flags;
+    int i;
 
     mutex_lock(&g_touch_v2_init_lock);
     if (g_touch_v2_input_inject_event_registered) {
@@ -333,6 +430,8 @@ void touch_v2_exit(void)
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
     g_touch_v2_event_count = 0;
     memset(g_touch_v2_slot_active, 0, sizeof(g_touch_v2_slot_active));
+    for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i)
+        g_touch_v2_hw_slot[i] = -1;
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
     atomic_set(&g_touch_v2_draining, 0);
 }

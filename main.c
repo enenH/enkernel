@@ -161,50 +161,44 @@ static int g_reboot_kprobe_registered;
 
 /* ---- fd installation ---- */
 
-static int install_fd(void)
-{
-    struct file *filp;
-    int fd;
-
-    if (current_uid().val > 1000)
-        return -EPERM;
-
-    fd = get_unused_fd_flags(O_CLOEXEC);
-    if (fd < 0)
-        return fd;
-
-    filp = anon_inode_getfile("[dfm]", &drv_fops, NULL,
-                              O_RDWR | O_CLOEXEC);
-    if (IS_ERR(filp)) {
-        put_unused_fd(fd);
-        return PTR_ERR(filp);
-    }
-
-    fd_install(fd, filp);
-    return fd;
-}
-
 int install_fd_to_user(int __user *outp)
 {
+    struct file *filp;
     int fd;
 
     if (!outp)
         return -EFAULT;
 
-    fd = install_fd();
+    if (!dfm_is_initial_root())
+        return -EPERM;
+
+    fd = get_unused_fd_flags(O_CLOEXEC);
+    if (fd < 0) {
+        if (copy_to_user(outp, &fd, sizeof(fd)))
+            return -EFAULT;
+        return fd;
+    }
+
+    filp = anon_inode_getfile("[dfm]", &drv_fops, NULL,
+                              O_RDWR | O_CLOEXEC);
+    if (IS_ERR(filp)) {
+        int err = PTR_ERR(filp);
+
+        put_unused_fd(fd);
+        if (copy_to_user(outp, &err, sizeof(err)))
+            return -EFAULT;
+        return err;
+    }
+
     if (copy_to_user(outp, &fd, sizeof(fd))) {
         pr_err("install fd copy_to_user failed\n");
-        if (fd >= 0) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,11, 0)
-            close_fd(fd);
-#else
-            ksys_close(fd);
-#endif
-        }
+        put_unused_fd(fd);
+        fput(filp);
         return -EFAULT;
     }
 
-    return fd < 0 ? fd : 0;
+    fd_install(fd, filp);
+    return 0;
 }
 
 /* ---- task_work callback to install fd from process context ---- */
@@ -233,11 +227,13 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
     unsigned long arg4;
     struct install_tw *tw;
 
-    if (current_uid().val > 1000)
+    if (!regs || !dfm_is_initial_root())
         return 0;
 
     /* ARM64 syscall wrapper: first arg is pointer to user pt_regs */
     real_regs = (struct pt_regs *)regs->regs[0];
+    if (!real_regs)
+        return 0;
 
     magic1 = (int)real_regs->regs[0];
     magic2 = (int)real_regs->regs[1];

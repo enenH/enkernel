@@ -19,13 +19,20 @@ inline void log(int priority, const char* format, ...) {
 }
 } // namespace enkernel::detail
 
+#if defined(ENKERNEL_ENABLE_LOGCAT) || defined(NENEHZ_ENABLE_LOGCAT)
+#define ENKERNEL_DETAIL_LOG(prio, ...) ::enkernel::detail::log((prio), __VA_ARGS__)
+#else
+#define ENKERNEL_DETAIL_LOG(prio, ...) \
+    do { if constexpr (false) ::enkernel::detail::log((prio), __VA_ARGS__); } while (0)
+#endif
+
 #ifndef NDEBUG
-#define LOGD(...) ::enkernel::detail::log(ANDROID_LOG_DEBUG, __VA_ARGS__)
+#define LOGD(...) ENKERNEL_DETAIL_LOG(ANDROID_LOG_DEBUG, __VA_ARGS__)
 #else
 #define LOGD(...) ((void)0)
 #endif
-#define LOGI(...) ::enkernel::detail::log(ANDROID_LOG_INFO, __VA_ARGS__)
-#define LOGW(...) ::enkernel::detail::log(ANDROID_LOG_WARN, __VA_ARGS__)
-#define LOGE(...) ::enkernel::detail::log(ANDROID_LOG_ERROR, __VA_ARGS__)
+#define LOGI(...) ENKERNEL_DETAIL_LOG(ANDROID_LOG_INFO, __VA_ARGS__)
+#define LOGW(...) ENKERNEL_DETAIL_LOG(ANDROID_LOG_WARN, __VA_ARGS__)
+#define LOGE(...) ENKERNEL_DETAIL_LOG(ANDROID_LOG_ERROR, __VA_ARGS__)
 
 #endif

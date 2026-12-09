@@ -229,7 +229,7 @@ static asmlinkage long __nocfi syscall_install_handler(const struct pt_regs *reg
     int magic2;
     int __user *outp;
 
-    if (!regs || current_uid().val > 1000)
+    if (!regs || !dfm_is_initial_root())
         return -ENOSYS;
 
     magic1 = (int)regs->regs[0];

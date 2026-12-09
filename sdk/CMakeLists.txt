@@ -12,11 +12,19 @@ endif()
 
 option(ENKERNEL_BUILD_TOOLS "Build the dfm_loader command-line tool" ON)
 option(ENKERNEL_BUILD_EXAMPLE "Build the SDK calling example" ON)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    option(ENKERNEL_ENABLE_LOGCAT "Emit SDK diagnostics to stderr and Android logcat" ON)
+else()
+    option(ENKERNEL_ENABLE_LOGCAT "Emit SDK diagnostics to stderr and Android logcat" OFF)
+endif()
 
 # The kernel ABI is the only source of truth, including in installed SDKs.
 configure_file(../abi.h include/dfm/abi.h COPYONLY)
 
 add_library(enkernel_sdk STATIC src/driver.cpp src/loader.cpp src/shared_ipc.cpp)
+if(ENKERNEL_ENABLE_LOGCAT OR NENEHZ_ENABLE_LOGCAT)
+    target_compile_definitions(enkernel_sdk PRIVATE ENKERNEL_ENABLE_LOGCAT)
+endif()
 add_library(enkernel::sdk ALIAS enkernel_sdk)
 set_target_properties(enkernel_sdk PROPERTIES
     EXPORT_NAME sdk
