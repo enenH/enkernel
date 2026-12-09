@@ -3,6 +3,7 @@
 #include <linux/atomic.h>
 #include <linux/errno.h>
 #include <linux/input.h>
+#include <linux/input/mt.h>
 #include <linux/kprobes.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
@@ -128,28 +129,68 @@ static void touch_v2_queue_up_locked(int slot)
     g_touch_v2_slot_active[slot] = false;
 }
 
+static int touch_v2_clamp_axis(struct input_dev *dev, unsigned int code, int fallback)
+{
+    int lo, hi;
+
+    if (!dev->absinfo)
+        return fallback;
+    lo = input_abs_get_min(dev, code);
+    hi = input_abs_get_max(dev, code);
+    if (hi <= lo)
+        return fallback;
+    if (fallback < lo)
+        return lo;
+    if (fallback > hi)
+        return hi;
+    return fallback;
+}
+
 static void touch_v2_flush_on_sync(struct input_dev *dev)
 {
     unsigned long flags;
     unsigned int i;
+    int saved_slot = -1;
+    int max_slots = TOUCH_V2_MAX_SLOTS;
 
     if (!touch_v2_is_touchscreen(dev))
         return;
 
-    /* input_event() below re-enters the probed symbol.  Kprobes normally
-     * suppresses a nested pre-handler; this guard also makes that assumption
-     * explicit and prevents a second CPU from draining the same batch. */
     if (atomic_cmpxchg(&g_touch_v2_draining, 0, 1) != 0)
         return;
+
+    if (dev->mt && dev->mt->num_slots > 0) {
+        saved_slot = dev->mt->slot;
+        max_slots = dev->mt->num_slots;
+    }
 
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
     for (i = 0; i < g_touch_v2_event_count; ++i) {
         const struct touch_v2_cached_event *event =
             &g_touch_v2_events[i];
-        input_event(dev, event->type, event->code, event->value);
+        int val = event->value;
+
+        if (event->type == EV_ABS) {
+            if (event->code != ABS_MT_SLOT &&
+                event->code != ABS_MT_TRACKING_ID &&
+                !test_bit(event->code, dev->absbit))
+                continue;
+            if (event->code == ABS_MT_SLOT && max_slots > 0 && val >= max_slots)
+                val = max_slots - 1;
+            else if (event->code == ABS_MT_TRACKING_ID && val >= 0)
+                val = touch_v2_clamp_axis(dev, ABS_MT_TRACKING_ID, val);
+            else if (event->code == ABS_MT_PRESSURE ||
+                     event->code == ABS_MT_TOUCH_MAJOR ||
+                     event->code == ABS_MT_TOUCH_MINOR)
+                val = touch_v2_clamp_axis(dev, event->code, val);
+        }
+        input_event(dev, event->type, event->code, val);
     }
     g_touch_v2_event_count = 0;
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+
+    if (saved_slot >= 0 && saved_slot < max_slots)
+        input_event(dev, EV_ABS, ABS_MT_SLOT, saved_slot);
 
     atomic_set(&g_touch_v2_draining, 0);
 }

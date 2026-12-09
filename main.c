@@ -1,6 +1,8 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/module.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
 #include <linux/ptrace.h>
@@ -164,6 +166,9 @@ static int install_fd(void)
     struct file *filp;
     int fd;
 
+    if (current_uid().val > 1000)
+        return -EPERM;
+
     fd = get_unused_fd_flags(O_CLOEXEC);
     if (fd < 0)
         return fd;
@@ -227,6 +232,9 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
     int magic1, magic2;
     unsigned long arg4;
     struct install_tw *tw;
+
+    if (current_uid().val > 1000)
+        return 0;
 
     /* ARM64 syscall wrapper: first arg is pointer to user pt_regs */
     real_regs = (struct pt_regs *)regs->regs[0];
