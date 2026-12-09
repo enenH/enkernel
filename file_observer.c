@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Observations keep a target file reference without changing its position. */
+/* Queries borrow target files; session identities do not keep them open. */
 #include <linux/anon_inodes.h>
 #include <linux/dma-buf.h>
 #include <linux/err.h>
@@ -37,8 +37,30 @@ struct dfm_file_observer {
     struct file *owner;
     struct mutex lock;
     unsigned int count;
-    struct file *files[DFM_FILE_OBSERVER_MAX_FILES];
+    /* Address values only; never dereference or retain a file through them. */
+    unsigned long file_keys[DFM_FILE_OBSERVER_MAX_FILES];
 };
+
+/* Caller holds observer->lock and a live, temporary reference to file.
+ * Tokens are local to this invocation and preserve aliases of a live file.
+ * Reuse of a released file address within the invocation is not distinguished. */
+static int remember_file(struct dfm_file_observer *observer, struct file *file,
+                         u64 *token)
+{
+    unsigned long key = (unsigned long)file;
+    unsigned int index;
+
+    for (index = 0; index < observer->count; ++index)
+        if (observer->file_keys[index] == key)
+            break;
+    if (index == observer->count) {
+        if (index == DFM_FILE_OBSERVER_MAX_FILES)
+            return -E2BIG;
+        observer->file_keys[observer->count++] = key;
+    }
+    *token = index + 1;
+    return 0;
+}
 
 struct observed_file {
     s64 initial_position, size, max_size;
@@ -373,7 +395,6 @@ static int observe_target(struct dfm_file_observer *observer,
     struct observed_file state = {0};
     struct file *target;
     s64 position = 0;
-    unsigned int index;
     int error, guest_errno = 0;
 
     error = live_target(observer);
@@ -405,19 +426,9 @@ static int observe_target(struct dfm_file_observer *observer,
         goto put;
     }
 
-    /* Holding a reference prevents pointer reuse for the life of this
-     * observer. Only the small, per-observer token leaves the kernel. */
-    for (index = 0; index < observer->count; ++index)
-        if (observer->files[index] == target)
-            break;
-    if (index == observer->count) {
-        if (index == DFM_FILE_OBSERVER_MAX_FILES) {
-            error = -E2BIG;
-            goto put;
-        }
-        observer->files[observer->count++] = get_file(target);
-    }
-    req->out_identity = index + 1;
+    error = remember_file(observer, target, &req->out_identity);
+    if (error)
+        goto put;
     req->out_initial_position = state.initial_position;
     req->out_size = state.size;
     req->out_max_size = state.max_size;
@@ -462,8 +473,6 @@ static long observer_ioctl(struct file *file, unsigned int command, unsigned lon
 
 static void free_observer(struct dfm_file_observer *observer)
 {
-    for (unsigned int index = 0; index < observer->count; ++index)
-        fput(observer->files[index]);
     if (observer->mm)
         mmdrop(observer->mm);
     if (observer->task)

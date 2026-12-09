@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Read-only native futex continuations. Matching uses the Linux syscall ABI,
- * the pinned mm and the kernel's actual futex sleep site, never application
+ * the retained mm identity and the kernel's actual futex sleep site, never application
  * instruction addresses, thread names, mutex encodings or queue layouts. */
 #include <linux/mm.h>
 #include <linux/mutex.h>
@@ -47,7 +47,7 @@ static bool context_alive(struct futex_context *context)
 static void free_context(struct futex_context *context)
 {
     list_del(&context->list);
-    mmput(context->mm);
+    mmdrop(context->mm);
     put_task_struct(context->task);
     kfree(context);
     context_count--;
@@ -61,9 +61,10 @@ static struct futex_context *find_context(struct file *owner)
     return NULL;
 }
 
-/* contexts_lock pins this mm across every discovery and validation ioctl.
- * No task/mm address is exported. Rebinding to an exec or another process
- * retires the old context id, even if numeric PIDs are reused. */
+/* Retain only mm_count between ioctls: the identity cannot be recycled, but
+ * mm_users can reach zero and tear down the target's mappings on exit/exec.
+ * Sampling only compares this pointer; it never dereferences its address space.
+ * No task/mm address is exported. Rebinding retires the old context id. */
 static struct futex_context *open_context(struct file *owner, pid_t pid)
 {
     struct futex_context *context = find_context(owner);
@@ -101,7 +102,9 @@ static struct futex_context *open_context(struct file *owner, pid_t pid)
     }
     context->owner = owner;
     context->task = task;
+    mmgrab(mm);
     context->mm = mm;
+    mmput(mm);
     context->identity = atomic64_inc_return(&next_context_id);
     if (!context->identity) context->identity = atomic64_inc_return(&next_context_id);
     list_add(&context->list, &contexts);

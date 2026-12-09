@@ -14,6 +14,20 @@ make -j"$(nproc)" KDIR="$KERNEL_SRC"
 
 CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. Pull request archives are available in the `dfm-kernel-modules` workflow artifact.
 
+## Observer lifetimes
+
+`DFM_CAP_OBSERVER_LIFETIME` is required by current clients. Futex contexts retain
+the `mm_struct` identity through `mm_count`, without retaining `mm_users` between
+queries, so target exit or exec can tear down the old mappings normally.
+
+File observers hold target files only during an individual query. The session
+stores address values as comparison keys and gives duplicate descriptors of a
+live file the same token. It never dereferences those saved values. Reuse of a
+released file address within the same invocation is outside the model's contract
+and is not distinguished. The token table is discarded with the observer; it
+requires no file-release probe. Query-local references can still postpone final
+release until that query finishes.
+
 ## SurfaceFlinger SELinux access
 
 The module registers an `avc_denied` return probe for the exact source context

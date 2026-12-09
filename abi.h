@@ -74,7 +74,10 @@
 #define DFM_CAP_SF_AVC_BYPASS    (1ULL << 3)
 #define DFM_CAP_FILE_OBSERVER   (1ULL << 4)
 #define DFM_CAP_SF_NETD_SOCKET  (1ULL << 5)
-#define DFM_CAP_REQUIRED (DFM_CAP_FUTEX_THREADS | DFM_CAP_UDP_SOCKET_BIND | DFM_CAP_UDP_CAPTURE_V2)
+/* Futex sessions retain only mm identity. File sessions hold target files only
+ * during individual queries, with call-local address tokens (see query below). */
+#define DFM_CAP_OBSERVER_LIFETIME (1ULL << 6)
+#define DFM_CAP_REQUIRED (DFM_CAP_FUTEX_THREADS | DFM_CAP_UDP_SOCKET_BIND | DFM_CAP_UDP_CAPTURE_V2 | DFM_CAP_OBSERVER_LIFETIME)
 /* Read-only handshake. A version-0 request is rejected before any operation.
  * Features describe implemented transports, not a guarantee that every target
  * task or kernel sleep site can be sampled. Runtime errors stay explicit. */
@@ -100,7 +103,8 @@ struct dfm_file_observer_open_req {
 
 /* Offsets are signed. A transport failure is an ioctl error. A successful
  * observation of a native syscall failure returns a positive out_errno.
- * Identity is local to the observer and shared by dup aliases. */
+ * Identity is local to the observer and shared by dup aliases. Native tokens
+ * do not distinguish reuse of a released file address within one session. */
 struct dfm_file_observer_query_req {
     uint32_t version, target_fd, op, reserved0;
     int64_t offset;
@@ -122,7 +126,7 @@ struct dfm_file_observer_query_req {
 
 /* An observed AArch64 waiter, never a stopped or modified target thread.
  * All registers and TLS come from one stable inactive interval. context_id
- * names an opaque file-owned pinned task/mm session, not a kernel address.
+ * names an opaque file-owned task/mm-identity session, not a kernel address.
  * Validation must succeed before an emulated result using it is published. */
 struct dfm_futex_thread {
     uint64_t x[31], sp, pc, tls, tpidrro;
