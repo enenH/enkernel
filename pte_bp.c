@@ -2,6 +2,7 @@
 /* UXN execution traps inspired by Linux-android-arm64/lsdriver. See
  * docs/third-party/LsLucky-NOTICE.md. Instructions execute natively at EL0. */
 #include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/bottom_half.h>
 #include <linux/delay.h>
 #include <linux/kallsyms.h>
@@ -33,6 +34,7 @@
 #include <asm/pgtable.h>
 #include <asm/sysreg.h>
 #include "abi.h"
+#include "process_mem.h"
 #include "pte_bp.h"
 #include "pte_bp_policy.h"
 #include "syscall.h"
@@ -796,13 +798,16 @@ long dfm_pte_set(struct file *owner, void __user *arg)
     struct task_struct *task;
     struct mm_struct *mm;
     struct pte_session *s;
+    const struct cred *saved_cred;
     unsigned int i, j;
     unsigned long flags;
+    bool direct_cap, allowed;
     int rc;
     if (copy_from_user(&req, arg, sizeof(req))) return -EFAULT;
     rc = dfm_pte_validate(&req, TASK_SIZE);
     if (rc) return rc;
-    if (!ns_capable(&init_user_ns, CAP_SYS_PTRACE)) return -EPERM;
+    direct_cap = ns_capable(&init_user_ns, CAP_SYS_PTRACE);
+    if (!direct_cap && !dfm_is_systemui_caller(owner)) return -EPERM;
     mutex_lock(&control_lock);
     if (session) { rc = session->owner == owner ? -EALREADY : -EBUSY; goto unlock; }
     rc = ensure_hooks();
@@ -813,7 +818,14 @@ long dfm_pte_set(struct file *owner, void __user *arg)
     if (task) get_task_struct(task);
     rcu_read_unlock();
     if (!task) { rc = -ESRCH; goto unlock; }
-    if (!may_access(task)) { rc = -EACCES; goto put_task; }
+    if (direct_cap) {
+        allowed = may_access(task);
+    } else {
+        saved_cred = override_creds(owner->f_cred);
+        allowed = may_access(task);
+        revert_creds(saved_cred);
+    }
+    if (!allowed) { rc = -EACCES; goto put_task; }
 #ifdef CONFIG_COMPAT
     if (test_tsk_thread_flag(task, TIF_32BIT)) {
         rc = -EOPNOTSUPP; goto put_task;
@@ -938,7 +950,7 @@ long dfm_pte_rules(struct file *owner, void __user *arg)
     if (req.abi_version != DFM_PTE_RULES_ABI_VERSION || req.flags || req.reserved ||
         !req.generation || req.count > DFM_PTE_MAX_POINTS ||
         (!!req.count != !!req.rules)) return -EINVAL;
-    if (!ns_capable(&init_user_ns, CAP_SYS_PTRACE)) return -EPERM;
+    if (!ns_capable(&init_user_ns, CAP_SYS_PTRACE) && !dfm_is_systemui_caller(owner)) return -EPERM;
     rules = kvcalloc(DFM_PTE_MAX_POINTS, sizeof(*rules), GFP_KERNEL);
     if (!rules) return -ENOMEM;
     if (req.count && copy_from_user(rules, u64_to_user_ptr(req.rules), req.count*sizeof(*rules))) {

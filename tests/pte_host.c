@@ -98,7 +98,9 @@ static void local_bh_disable(void) { ++bh_depth; }
 static void local_bh_enable(void) { assert(bh_depth==1); --bh_depth; }
 static int control_lock, init_user_ns;
 static bool ptrace_capable = true;
+static bool systemui_delegated = false;
 static bool ns_capable(int *ns, int cap) { (void)ns; (void)cap; return ptrace_capable; }
+static bool dfm_is_systemui_caller(struct file *owner) { (void)owner; return systemui_delegated; }
 static void mutex_lock(int *lock) { assert(!*lock); ++*lock; }
 static void mutex_unlock(int *lock) { assert(*lock==1); --*lock; }
 static void *kvcalloc(size_t n, size_t size, int flags) { (void)flags; return calloc(n,size); }
@@ -269,7 +271,7 @@ static void reset(void)
     sync_user_fpsimd = NULL; sync_calls = 0;
     flush_user_fpsimd=flush_fp_mock;update_user_fpsimd=update_fp_mock;
     assert(!srcu_readers && !bh_depth && !control_lock);
-    syncs=flush_calls=update_calls=0;fp_foreign=false;ptrace_capable=true;
+    syncs=flush_calls=update_calls=0;fp_foreign=false;ptrace_capable=true;systemui_delegated=false;
     update_saved_only=false;on_sync=NULL;
     memset(&live_fp, 0, sizeof(live_fp));
     for (unsigned n = 0; n < 32; ++n)
@@ -322,7 +324,11 @@ static void persistent_rules(bool saved_only)
     update_saved_only=saved_only;
     assert(dfm_pte_rules(&outsider,&req)==-EACCES && !state.rule_count);
     req.generation=2;assert(dfm_pte_rules(state.owner,&req)==-ESTALE);req.generation=1;
-    ptrace_capable=false;assert(dfm_pte_rules(state.owner,&req)==-EPERM);ptrace_capable=true;
+    ptrace_capable=false;assert(dfm_pte_rules(state.owner,&req)==-EPERM);
+    systemui_delegated=true;assert(dfm_pte_rules(&outsider,&req)==-EACCES);
+    assert(dfm_pte_rules(state.owner,&req)==0 && state.rules_active && syncs==1);
+    state.rules_active=false;state.rule_count=0;syncs=0;
+    systemui_delegated=false;ptrace_capable=true;
     rule.x_mask|=1U<<31;assert(dfm_pte_rules(state.owner,&req)==-EINVAL);rule.x_mask&=~(1U<<31);
     rule.x[1]=1;assert(dfm_pte_rules(state.owner,&req)==-EINVAL);rule.x[1]=0;
     rule.q[1][1]=1;assert(dfm_pte_rules(state.owner,&req)==-EINVAL);rule.q[1][1]=0;

@@ -103,6 +103,11 @@ out:
     return allowed;
 }
 
+bool dfm_is_systemui_caller(struct file *driver_file)
+{
+    return systemui_caller(driver_file);
+}
+
 static bool caller_allowed(struct file *driver_file)
 {
     const struct cred *cred = current_cred();

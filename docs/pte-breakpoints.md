@@ -38,8 +38,9 @@ of that description share ownership. Independent driver descriptions cannot
 read or clear it. SET returns EALREADY for the same owner or EBUSY for another
 owner until CLEAR/final close. CLEAR is idempotent; it never unloads the module.
 
-SET requires CAP_SYS_PTRACE in the initial user namespace and the target's
-normal ptrace access check, including LSM policy. A session holds the exact mm
+SET requires either CAP_SYS_PTRACE in the initial user namespace or the
+root-delegated SystemUI caller policy (see docs/sensor-systemui.md), plus the
+target's normal ptrace access check, including LSM policy. A session holds the exact mm
 identity, not the numeric PID. Fork/exec/PID reuse cannot retarget it. READ is
 a non-destructive bounded snapshot with at most 64 records, ordered oldest to
 newest. Under the state lock, READ copies the header once and the valid records
