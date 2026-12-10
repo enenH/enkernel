@@ -1288,24 +1288,146 @@ long kgsl_syncsource_peek(void __user *arg)
     return ret;
 }
 
-/* These forward declarations intentionally match the vendor handler's CFI
- * type. Never cast a file ioctl callback to the internal INFO signature. */
-struct kgsl_device_private;
-typedef long (*kgsl_info_fn)(struct kgsl_device_private *, unsigned int, void *);
+#define KGSL_GPUOBJ_CACHE_SIZE 512U
+#define KGSL_IOCTL_GPUOBJ_INFO_CMD \
+    ((unsigned int)_IOWR(0x09, 0x47, struct dfm_kgsl_gpuobj_info))
+
+struct kgsl_gpuobj_cache_entry {
+    pid_t tgid;
+    u64 seq;
+    struct dfm_kgsl_gpuobj_info info;
+    bool valid;
+};
+
+struct kgsl_gpuobj_info_probe_ctx {
+    void *data;
+    pid_t tgid;
+    u32 object_id;
+};
+
+static DEFINE_SPINLOCK(g_kgsl_gpuobj_cache_lock);
+static struct kgsl_gpuobj_cache_entry g_kgsl_gpuobj_cache[KGSL_GPUOBJ_CACHE_SIZE];
+static u64 g_kgsl_gpuobj_cache_seq;
+static bool g_kgsl_gpuobj_hook_ok;
+
+static void kgsl_gpuobj_cache_store(pid_t tgid,
+                                    const struct dfm_kgsl_gpuobj_info *info)
+{
+    unsigned long flags;
+    unsigned int i;
+    unsigned int target = 0;
+    u64 oldest_seq = U64_MAX;
+    bool found_free = false;
+
+    if (tgid <= 0 || !info || info->id == 0U)
+        return;
+
+    spin_lock_irqsave(&g_kgsl_gpuobj_cache_lock, flags);
+    for (i = 0; i < KGSL_GPUOBJ_CACHE_SIZE; i++) {
+        struct kgsl_gpuobj_cache_entry *e = &g_kgsl_gpuobj_cache[i];
+
+        if (e->valid && e->tgid == tgid && e->info.id == info->id) {
+            e->info = *info;
+            e->info.padding = 0;
+            e->seq = ++g_kgsl_gpuobj_cache_seq;
+            spin_unlock_irqrestore(&g_kgsl_gpuobj_cache_lock, flags);
+            return;
+        }
+        if (!e->valid && !found_free) {
+            found_free = true;
+            target = i;
+        } else if (!found_free && e->seq < oldest_seq) {
+            oldest_seq = e->seq;
+            target = i;
+        }
+    }
+
+    g_kgsl_gpuobj_cache[target].tgid = tgid;
+    g_kgsl_gpuobj_cache[target].seq = ++g_kgsl_gpuobj_cache_seq;
+    g_kgsl_gpuobj_cache[target].info = *info;
+    g_kgsl_gpuobj_cache[target].info.padding = 0;
+    g_kgsl_gpuobj_cache[target].valid = true;
+    spin_unlock_irqrestore(&g_kgsl_gpuobj_cache_lock, flags);
+}
+
+static bool kgsl_gpuobj_cache_lookup(pid_t tgid, u32 object_id,
+                                     struct dfm_kgsl_gpuobj_info *out)
+{
+    unsigned long flags;
+    unsigned int i;
+
+    if (tgid <= 0 || object_id == 0U || !out)
+        return false;
+
+    spin_lock_irqsave(&g_kgsl_gpuobj_cache_lock, flags);
+    for (i = 0; i < KGSL_GPUOBJ_CACHE_SIZE; i++) {
+        const struct kgsl_gpuobj_cache_entry *e = &g_kgsl_gpuobj_cache[i];
+
+        if (e->valid && e->tgid == tgid && e->info.id == object_id) {
+            *out = e->info;
+            spin_unlock_irqrestore(&g_kgsl_gpuobj_cache_lock, flags);
+            return true;
+        }
+    }
+    spin_unlock_irqrestore(&g_kgsl_gpuobj_cache_lock, flags);
+    return false;
+}
+
+static int kgsl_gpuobj_info_entry(struct kretprobe_instance *ri,
+                                  struct pt_regs *r)
+{
+    struct kgsl_gpuobj_info_probe_ctx *ctx =
+        (struct kgsl_gpuobj_info_probe_ctx *)ri->data;
+    unsigned int cmd = (unsigned int)r->regs[1];
+    void *data = (void *)r->regs[2];
+    u32 id = 0;
+
+    if (cmd != KGSL_IOCTL_GPUOBJ_INFO_CMD || !data)
+        return 1;
+    if (copy_from_kernel_nofault(
+            &id, (const char *)data + offsetof(struct dfm_kgsl_gpuobj_info, id),
+            sizeof(id)))
+        return 1;
+
+    ctx->data = data;
+    ctx->tgid = task_tgid_nr(current);
+    ctx->object_id = id;
+    return 0;
+}
+
+static int kgsl_gpuobj_info_ret(struct kretprobe_instance *ri,
+                                struct pt_regs *r)
+{
+    struct kgsl_gpuobj_info_probe_ctx *ctx =
+        (struct kgsl_gpuobj_info_probe_ctx *)ri->data;
+    long ret = (long)regs_return_value(r);
+    struct dfm_kgsl_gpuobj_info info;
+
+    if (ret != 0 || !ctx->data || ctx->tgid <= 0)
+        return 0;
+    if (copy_from_kernel_nofault(&info, ctx->data, sizeof(info)))
+        return 0;
+    if (info.id == 0U || (ctx->object_id && info.id != ctx->object_id))
+        return 0;
+
+    info.padding = 0;
+    kgsl_gpuobj_cache_store(ctx->tgid, &info);
+    return 0;
+}
+
+static struct kretprobe g_kp_gpuobj_info = {
+    .kp = {
+        .symbol_name = "kgsl_ioctl_gpuobj_info",
+    },
+    .entry_handler = kgsl_gpuobj_info_entry,
+    .handler = kgsl_gpuobj_info_ret,
+    .data_size = sizeof(struct kgsl_gpuobj_info_probe_ctx),
+    .maxactive = 64,
+};
 
 static DEFINE_MUTEX(g_kgsl_query_runtime_lock);
 static struct kgsl_runtime_symbols g_kgsl_query_identity;
-static kgsl_info_fn g_kgsl_query_info;
 static bool g_kgsl_query_ready;
-
-static unsigned long kgsl_callable_symbol(const char *name)
-{
-    unsigned long jt = kgsl_lookup_cfi_symbol(name);
-
-    /* Preserve the CFI jump-table entry for an indirect call on older GKI.
-     * The unwrapped text addresses above are for fingerprinting, not calls. */
-    return jt ? jt : kallsyms_lookup_name(name);
-}
 
 static int kgsl_query_runtime(u32 *fail_stage)
 {
@@ -1321,16 +1443,14 @@ static int kgsl_query_runtime(u32 *fail_stage)
         *fail_stage = KGSL_PEEK_FAIL_FILE_IDENTITY;
         goto out;
     }
-    /* Optional: absence must not disable VALIDATE_FD or SYNCSOURCE_PEEK. */
-    g_kgsl_query_info = (kgsl_info_fn)
-        kgsl_callable_symbol("kgsl_ioctl_gpuobj_info");
     smp_store_release(&g_kgsl_query_ready, true);
 out:
     mutex_unlock(&g_kgsl_query_runtime_lock);
     return ret;
 }
 
-static struct file *kgsl_target_file(int pid, u32 fd, u32 *fail_stage)
+static struct file *kgsl_target_file(int pid, u32 fd, u32 *fail_stage,
+                                     pid_t *out_tgid)
 {
     struct task_struct *task;
     struct file *file = NULL;
@@ -1339,6 +1459,8 @@ static struct file *kgsl_target_file(int pid, u32 fd, u32 *fail_stage)
     int ret;
 
     *fail_stage = DFM_KGSL_QUERY_FAIL_TASK;
+    if (out_tgid)
+        *out_tgid = 0;
     rcu_read_lock();
     task = pid_task(find_vpid(pid), PIDTYPE_PID);
     if (task)
@@ -1373,44 +1495,31 @@ static struct file *kgsl_target_file(int pid, u32 fd, u32 *fail_stage)
     }
     task_unlock(task);
     mutex_unlock(&task->signal->cred_guard_mutex);
+    if (file && out_tgid)
+        *out_tgid = task_tgid_nr(task);
 out_task:
     put_task_struct(task);
     return file ? file : ERR_PTR(ret);
 }
 
-static int kgsl_query_gpuobj(struct file *file, struct dfm_kgsl_query_req *req)
+static int kgsl_query_gpuobj(pid_t target_tgid, struct dfm_kgsl_query_req *req)
 {
-    struct dfm_kgsl_gpuobj_info info = { .id = req->object_id };
-    struct kgsl_device_private *dev_priv;
-    long result;
+    struct dfm_kgsl_gpuobj_info info;
 
     req->out_fail_stage = DFM_KGSL_QUERY_FAIL_INFO_SYMBOL;
-    if (!g_kgsl_query_info)
+    if (!READ_ONCE(g_kgsl_gpuobj_hook_ok))
         return -EOPNOTSUPP;
-    dev_priv = READ_ONCE(file->private_data);
-    if (!dev_priv) {
-        req->out_fail_stage = KGSL_PEEK_FAIL_NOT_KGSL_FILE;
-        return -ENODEV;
+
+    /* Serve only from the passive kretprobe cache populated by the target's
+     * own kgsl_ioctl_gpuobj_info calls; never invoke KGSL handlers directly. */
+    if (!kgsl_gpuobj_cache_lookup(target_tgid, req->object_id, &info)) {
+        req->out_errno = ENOENT;
+        req->out_fail_stage = 0;
+        return 0;
     }
 
-    /* Native INFO obtains/releases its own temporary mem_entry reference and
-     * reads the vendor-specific memdesc fields (including footprint/guard-page
-     * rules). Only this fixed read-only handler can be invoked. There is no
-     * user command, user pointer, allocation/import or SET_INFO path here.
-     * The file reference keeps dev_priv and its owning module alive. */
-    result = g_kgsl_query_info(dev_priv,
-        _IOWR(0x09, 0x47, struct dfm_kgsl_gpuobj_info), &info);
-    req->out_fail_stage = DFM_KGSL_QUERY_FAIL_INFO_RESULT;
-    if (result < -MAX_ERRNO || result > 0)
-        return -EPROTO;
-    if (result < 0) {
-        req->out_errno = (s32)-result;
-    } else {
-        if (info.id != req->object_id || info.id == 0)
-            return -EPROTO;
-        info.padding = 0;
-        req->out_info = info;
-    }
+    info.padding = 0;
+    req->out_info = info;
     req->out_backend = DFM_KGSL_QUERY_BACKEND_NATIVE_INFO;
     req->out_fail_stage = 0;
     return 0;
@@ -1422,6 +1531,7 @@ long kgsl_query(void __user *arg)
     struct file *file;
     u32 *excluded = NULL;
     u32 i;
+    pid_t target_tgid = 0;
     int ret;
     enum kgsl_peek_fail_stage stage = KGSL_PEEK_FAIL_NONE;
 
@@ -1464,7 +1574,8 @@ long kgsl_query(void __user *arg)
     ret = kgsl_query_runtime(&req.out_fail_stage);
     if (ret)
         goto out;
-    file = kgsl_target_file(req.pid, req.target_fd, &req.out_fail_stage);
+    file = kgsl_target_file(req.pid, req.target_fd, &req.out_fail_stage,
+                            &target_tgid);
     if (IS_ERR(file)) {
         ret = PTR_ERR(file);
         if (ret == -EBADF) {
@@ -1498,7 +1609,7 @@ long kgsl_query(void __user *arg)
             req.out_backend = DFM_KGSL_QUERY_BACKEND_IDR_RCU;
         break;
     case DFM_KGSL_QUERY_GPUOBJ_INFO:
-        ret = kgsl_query_gpuobj(file, &req);
+        ret = kgsl_query_gpuobj(target_tgid, &req);
         break;
     }
 out_file:
@@ -1762,6 +1873,31 @@ static bool kgsl_present(void)
         }
     }
     return false;
+}
+
+int kgsl_hook_init(void)
+{
+    int ret;
+
+    if (!kgsl_present())
+        return 0;
+
+    ret = register_kretprobe(&g_kp_gpuobj_info);
+    if (ret) {
+        pr_warn("register_kretprobe kgsl_ioctl_gpuobj_info failed: %d\n", ret);
+        return ret;
+    }
+    WRITE_ONCE(g_kgsl_gpuobj_hook_ok, true);
+    pr_info("kgsl gpuobj hook armed\n");
+    return 0;
+}
+
+void kgsl_hook_exit(void)
+{
+    if (READ_ONCE(g_kgsl_gpuobj_hook_ok)) {
+        WRITE_ONCE(g_kgsl_gpuobj_hook_ok, false);
+        unregister_kretprobe(&g_kp_gpuobj_info);
+    }
 }
 
 int kgsl_hide_init(void)

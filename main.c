@@ -329,7 +329,13 @@ static int __init mod_init(void)
     if (ret < 0)
         pr_warn("CPU-clock mitigation unavailable: %d\n", ret);
 
-    (void)kgsl_hide_init();
+    ret = kgsl_hide_init();
+    if (ret < 0)
+        pr_warn("kgsl hide unavailable: %d\n", ret);
+
+    ret = kgsl_hook_init();
+    if (ret < 0)
+        pr_warn("kgsl gpuobj hook unavailable: %d\n", ret);
 
     remove_inte_proc_entries();
 
@@ -344,6 +350,7 @@ static void __exit mod_exit(void)
 {
     dfm_pte_exit();
     syscall_cpu_clock_exit();
+    kgsl_hook_exit();
     kgsl_hide_exit();
     if (g_reboot_kprobe_registered) {
         unregister_kprobe(&kp_reboot);
